@@ -20,11 +20,11 @@ struct GAMEKITFRAMEWORK_API FGKitUIFlowPolicy
 	GENERATED_BODY()
 
 	/** How CommonUI routes input while this entry is the effective top layer. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|UI|Window|Flow")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="UI Routers")
 	EGKitUIFlowInputMode InputMode = EGKitUIFlowInputMode::UIOnly;
 
 	/** Whether ordinary world interaction should be disabled while this entry owns navigation. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|UI|Window|Flow")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="UI Routers")
 	bool bBlocksWorldInteraction = true;
 };
 
@@ -78,12 +78,6 @@ public:
 	bool RequestCancel();
 	virtual bool RequestCancel_Implementation();
 
-	UFUNCTION(BlueprintPure, Category="GKit|UI|Window|Flow")
-	EGKitUIFlowLayer GetFlowLayer() const { return FlowLayer; }
-
-	UFUNCTION(BlueprintPure, Category="GKit|UI|Window|Flow")
-	FGKitUIFlowPolicy GetFlowPolicy() const { return FlowPolicy; }
-
 	/** Whether UI Flow may keep more than one instance of this authored route in its stack. */
 	UFUNCTION(BlueprintPure, Category="GKit|UI|Window|Flow")
 	bool AllowsMultipleInstances() const { return bAllowMultipleInstances; }
@@ -134,14 +128,6 @@ protected:
 
 	/** Called for context data that never became the committed context. */
 	virtual void NativeOnUncommittedWindowDataDiscarded(const FInstancedStruct& WindowData);
-
-	/** Authored destination stack. Window and Modal share one native widget contract. */
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit|UI|Window|Flow")
-	EGKitUIFlowLayer FlowLayer = EGKitUIFlowLayer::Window;
-
-	/** Authored input/world-interaction policy. UI Flow remains the runtime policy owner. */
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit|UI|Window|Flow")
-	FGKitUIFlowPolicy FlowPolicy;
 
 	/** Single-instance is the default. Repeated open requests can be idempotent. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit|UI|Window|Flow")

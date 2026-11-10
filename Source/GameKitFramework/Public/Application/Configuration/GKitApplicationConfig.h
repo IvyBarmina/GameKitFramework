@@ -6,6 +6,7 @@
 
 class UUserWidget;
 class UWorld;
+class UGKitScreenRegistry;
 
 UCLASS(BlueprintType)
 class GAMEKITFRAMEWORK_API UGKitApplicationConfig : public UPrimaryDataAsset
@@ -36,6 +37,10 @@ public:
 	/** Full-viewport transition overlay widget. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Application|Loading")
 	TSoftClassPtr<UUserWidget> TransitionOverlayClass;
+
+	/** Authored route table for CommonUI Window and Modal screens. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Presentation|UI Flow")
+	TSoftObjectPtr<UGKitScreenRegistry> ScreenRegistry;
 
 	virtual FPrimaryAssetId GetPrimaryAssetId() const override
 	{
