@@ -10,7 +10,8 @@ public class GameKitFramework : ModuleRules
 		{
 			"Core",
 			"CoreUObject",
-			"Engine"
+			"Engine",
+			"DeveloperSettings"
 		});
 	}
 }
