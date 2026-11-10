@@ -11,7 +11,8 @@ public class GameKitFramework : ModuleRules
 			"Core",
 			"CoreUObject",
 			"Engine",
-			"DeveloperSettings"
+			"DeveloperSettings",
+			"UMG"
 		});
 	}
 }
