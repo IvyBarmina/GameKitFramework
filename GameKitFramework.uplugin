@@ -7,6 +7,12 @@
 	"Category": "Framework",
 	"CanContainContent": false,
 	"EnabledByDefault": true,
+	"Plugins": [
+		{
+			"Name": "CommonUI",
+			"Enabled": true
+		}
+	],
 	"Modules": [
 		{
 			"Name": "GameKitFramework",
