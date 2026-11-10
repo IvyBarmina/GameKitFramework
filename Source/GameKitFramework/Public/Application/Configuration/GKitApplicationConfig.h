@@ -23,7 +23,7 @@ public:
 
 	/** Main gameplay map. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Application")
-	TSoftObjectPtr<UWorld> GameMap;
+	TSoftObjectPtr<UWorld> DefaultGameMap;
 
 	/** Replaceable root widget for the frontend. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Presentation")
