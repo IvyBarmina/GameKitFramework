@@ -90,6 +90,9 @@ void UGKitUIFlowSubsystem::UnregisterStacks(
 	ModalStack.Reset();
 	WidgetPolicies.Reset();
 	WidgetRoutes.Reset();
+	bGameplayInputAvailable = true;
+	bApplicationInputAvailable = false;
+	bPresentationInputSuppressed = false;
 	RefreshEffectivePolicy();
 }
 
@@ -163,8 +166,7 @@ UGKitWindowWidget* UGKitUIFlowSubsystem::OpenWindow(const FGKitWindowRequest& Re
 	}
 
 	const TSubclassOf<UGKitWindowWidget> WindowClass = Route.WindowClass.LoadSynchronous();
-	const UGKitWindowWidget* WindowDefaults = WindowClass ? WindowClass->GetDefaultObject<UGKitWindowWidget>() : nullptr;
-	if (!WindowDefaults)
+	if (!WindowClass)
 	{
 		UE_LOG(LogGKitUIFlow, Warning, TEXT("UI Flow Open Window ignored: route %s could not resolve its Window class."), *Request.Route.ToString());
 		return nullptr;
@@ -179,7 +181,7 @@ UGKitWindowWidget* UGKitUIFlowSubsystem::OpenWindow(const FGKitWindowRequest& Re
 		return nullptr;
 	}
 
-	if (!WindowDefaults->AllowsMultipleInstances() && FindWindowByRoute(TargetStack, Request.Route))
+	if (!Route.bAllowMultipleInstances && FindWindowByRoute(TargetStack, Request.Route))
 	{
 		// Open has no hidden replacement semantics. Context changes use UpdateWindowContext explicitly.
 		return nullptr;
@@ -221,8 +223,7 @@ UGKitWindowWidget* UGKitUIFlowSubsystem::ToggleWindow(const FGKitWindowRequest& 
 	}
 
 	const TSubclassOf<UGKitWindowWidget> WindowClass = Route.WindowClass.LoadSynchronous();
-	const UGKitWindowWidget* WindowDefaults = WindowClass ? WindowClass->GetDefaultObject<UGKitWindowWidget>() : nullptr;
-	if (!WindowDefaults)
+	if (!WindowClass)
 	{
 		UE_LOG(LogGKitUIFlow, Warning, TEXT("UI Flow Toggle Window ignored: route %s could not resolve its Window class."), *Request.Route.ToString());
 		return nullptr;
@@ -236,7 +237,7 @@ UGKitWindowWidget* UGKitUIFlowSubsystem::ToggleWindow(const FGKitWindowRequest& 
 		return nullptr;
 	}
 
-	if (WindowDefaults->AllowsMultipleInstances())
+	if (Route.bAllowMultipleInstances)
 	{
 		UCommonActivatableWidget* ActiveWidget = TargetStack->GetActiveWidget();
 		const FGameplayTag* ActiveRoute = ActiveWidget

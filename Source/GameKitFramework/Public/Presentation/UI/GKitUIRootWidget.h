@@ -1,0 +1,85 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Blueprint/UserWidget.h"
+#include "Presentation/UI/GKitNotificationViewWidget.h"
+#include "GKitUIRootWidget.generated.h"
+
+class UCommonActivatableWidgetStack;
+class UPanelWidget;
+class UGKitCineShuttersWidget;
+class UGKitUIFlowSubsystem;
+
+/** Blueprint-authored UI composition. Runtime owns only registration and transient notification scheduling. */
+UCLASS(BlueprintType, Blueprintable)
+class GAMEKITFRAMEWORK_API UGKitUIRootWidget : public UUserWidget
+{
+	GENERATED_BODY()
+
+public:
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Flow", meta=(DisplayName="Register Flow Stacks"))
+	void RegisterFlowStacks(UCommonActivatableWidgetStack* InWindowStack, UCommonActivatableWidgetStack* InModalStack);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Layers")
+	void RegisterHUDLayer(UPanelWidget* InLayer);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Layers")
+	void RegisterWorldOverlayLayer(UPanelWidget* InLayer);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Layers")
+	void RegisterPersistentOverlayLayer(UPanelWidget* InLayer);
+
+	/** Announces gameplay HUD visibility intent to the authored Root so it can play its own transition. */
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|HUD", meta=(DisplayName="Set Gameplay HUD Visible"))
+	void SetGameplayHUDVisible(bool bVisible);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Notifications", meta=(DisplayName="Register Notification Host"))
+	void RegisterNotificationHost(UPanelWidget* InHost, TSubclassOf<UGKitNotificationViewWidget> InViewClass);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Notifications", meta=(DisplayName="Enqueue Notification"))
+	void EnqueueNotification(const FGKitNotificationRequest& Request);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Screen Effects")
+	void RegisterCineShutters(UGKitCineShuttersWidget* InCineShutters);
+
+	UFUNCTION(BlueprintPure, Category="GKit|UI|Root|Layers")
+	UPanelWidget* GetHUDLayer() const { return HUDLayer; }
+
+	UFUNCTION(BlueprintPure, Category="GKit|UI|Root|Layers")
+	UPanelWidget* GetWorldOverlayLayer() const { return WorldOverlayLayer; }
+
+	UFUNCTION(BlueprintPure, Category="GKit|UI|Root|Layers")
+	UPanelWidget* GetPersistentOverlayLayer() const { return PersistentOverlayLayer; }
+
+	UFUNCTION(BlueprintPure, Category="GKit|UI|Root|Notifications")
+	int32 GetQueuedNotificationCount() const { return PendingNotifications.Num(); }
+
+	UFUNCTION(BlueprintPure, Category="GKit|UI|Root|Notifications")
+	int32 GetActiveNotificationCount() const { return ActiveNotificationViews.Num(); }
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="GKit|UI|Root|Notifications", meta=(ClampMin="1", UIMin="1"))
+	int32 MaxConcurrentNotifications = 2;
+
+	UFUNCTION(BlueprintImplementableEvent, Category="GKit|UI|Root|HUD")
+	void OnGameplayHUDVisibilityChanged(bool bVisible);
+
+protected:
+	virtual void NativeDestruct() override;
+
+private:
+	TWeakObjectPtr<UGKitUIFlowSubsystem> RegisteredFlow;
+	UPROPERTY(Transient) TObjectPtr<UCommonActivatableWidgetStack> RegisteredWindowStack = nullptr;
+	UPROPERTY(Transient) TObjectPtr<UCommonActivatableWidgetStack> RegisteredModalStack = nullptr;
+	UPROPERTY(Transient) TObjectPtr<UPanelWidget> HUDLayer = nullptr;
+	UPROPERTY(Transient) TObjectPtr<UPanelWidget> WorldOverlayLayer = nullptr;
+	UPROPERTY(Transient) TObjectPtr<UPanelWidget> PersistentOverlayLayer = nullptr;
+	UPROPERTY(Transient) TObjectPtr<UPanelWidget> NotificationHost = nullptr;
+	UPROPERTY(Transient) TSubclassOf<UGKitNotificationViewWidget> NotificationViewClass;
+	UPROPERTY(Transient) TObjectPtr<UGKitCineShuttersWidget> CineShuttersWidget = nullptr;
+	UPROPERTY(Transient) TArray<TObjectPtr<UGKitNotificationViewWidget>> ActiveNotificationViews;
+	TArray<FGKitNotificationRequest> PendingNotifications;
+	bool bRootTearingDown = false;
+
+	void PumpNotificationQueue();
+	void HandleNotificationFinished(UGKitNotificationViewWidget* FinishedView);
+};

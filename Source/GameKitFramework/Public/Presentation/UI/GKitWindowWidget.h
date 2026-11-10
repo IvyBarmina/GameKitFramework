@@ -13,7 +13,7 @@ enum class EGKitUIFlowInputMode : uint8
 	UIOnly
 };
 
-/** Small presentation policy authored by one Window/Modal class. */
+/** Compact presentation policy used by routed Window/Modal entries. */
 USTRUCT(BlueprintType)
 struct GAMEKITFRAMEWORK_API FGKitUIFlowPolicy
 {
@@ -68,6 +68,13 @@ public:
 	UFUNCTION(BlueprintCallable, Category="GKit|UI|Window|Navigation", meta=(DisplayName="Request Close"))
 	void RequestClose();
 
+	/** Requests a designer-owned action without binding this Window to an application lifecycle. */
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Window|Actions", meta=(DisplayName="Request Window Action"))
+	void RequestWindowAction(FName Action);
+
+	UFUNCTION(BlueprintImplementableEvent, Category="GKit|UI|Window|Actions", meta=(DisplayName="Window Action Requested"))
+	void OnWindowActionRequested(FName Action);
+
 	/** Semantic Back hook used by UI Flow and CommonUI Back handling. */
 	UFUNCTION(BlueprintCallable, BlueprintNativeEvent, Category="GKit|UI|Window|Navigation", meta=(DisplayName="Request Back"))
 	bool RequestBack();
@@ -77,10 +84,6 @@ public:
 	UFUNCTION(BlueprintCallable, BlueprintNativeEvent, Category="GKit|UI|Window|Navigation", meta=(DisplayName="Request Cancel"))
 	bool RequestCancel();
 	virtual bool RequestCancel_Implementation();
-
-	/** Whether UI Flow may keep more than one instance of this authored route in its stack. */
-	UFUNCTION(BlueprintPure, Category="GKit|UI|Window|Flow")
-	bool AllowsMultipleInstances() const { return bAllowMultipleInstances; }
 
 	/** Current committed typed WindowData. An invalid InstancedStruct means this Window has no data. */
 	UFUNCTION(BlueprintPure, Category="GKit|UI|Window|Data")
@@ -128,10 +131,6 @@ protected:
 
 	/** Called for context data that never became the committed context. */
 	virtual void NativeOnUncommittedWindowDataDiscarded(const FInstancedStruct& WindowData);
-
-	/** Single-instance is the default. Repeated open requests can be idempotent. */
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit|UI|Window|Flow")
-	bool bAllowMultipleInstances = false;
 
 private:
 	UPROPERTY(Transient)

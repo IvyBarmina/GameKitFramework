@@ -85,6 +85,14 @@ void UGKitWindowWidget::RequestClose()
 	DeactivateWidget();
 }
 
+void UGKitWindowWidget::RequestWindowAction(const FName Action)
+{
+	if (!Action.IsNone())
+	{
+		OnWindowActionRequested(Action);
+	}
+}
+
 bool UGKitWindowWidget::RequestBack_Implementation()
 {
 	RequestClose();

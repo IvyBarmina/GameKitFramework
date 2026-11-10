@@ -5,11 +5,15 @@
 	"FriendlyName": "GameKitFramework",
 	"Description": "Reusable game framework for Unreal Engine projects.",
 	"Category": "Framework",
-	"CanContainContent": false,
+	"CanContainContent": true,
 	"EnabledByDefault": true,
 	"Plugins": [
 		{
 			"Name": "CommonUI",
+			"Enabled": true
+		},
+		{
+			"Name": "NiagaraUIRenderer",
 			"Enabled": true
 		}
 	],

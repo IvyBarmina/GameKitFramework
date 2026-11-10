@@ -5,7 +5,7 @@
 #include "Presentation/UI/GKitWindowWidget.h"
 #include "GKitScreenRegistry.generated.h"
 
-/** Authored route and the single source of its stack layer and effective input policy. */
+/** Authored route and the single source of its stack layer, instance policy, and input policy. */
 USTRUCT(BlueprintType)
 struct GAMEKITFRAMEWORK_API FGKitScreenRoute
 {
@@ -24,7 +24,11 @@ struct GAMEKITFRAMEWORK_API FGKitScreenRoute
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="UI Routers")
 	EGKitUIFlowLayer FlowLayer = EGKitUIFlowLayer::Window;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="UI Routers")
+	/** Whether Open Window may add another instance of this route to its target stack. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="UI Routers", meta=(DisplayName="Allow Multiple Instances"))
+	bool bAllowMultipleInstances = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="UI Routers", meta=(ShowOnlyInnerProperties))
 	FGKitUIFlowPolicy FlowPolicy;
 };
 
