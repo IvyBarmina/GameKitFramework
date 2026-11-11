@@ -1,0 +1,683 @@
+#include "SGKitDevPanel.h"
+
+#include "Application/Composition/GKitApplicationSubsystem.h"
+#include "Application/Configuration/GKitApplicationConfig.h"
+#include "Application/Configuration/GKitApplicationConfigLibrary.h"
+#include "Application/Configuration/GKitProjectSettings.h"
+#include "Engine/Blueprint.h"
+#include "Engine/GameInstance.h"
+#include "Engine/World.h"
+#include "Editor.h"
+#include "Editor/EditorEngine.h"
+#include "Interfaces/IPluginManager.h"
+#include "ISettingsModule.h"
+#include "Modules/ModuleManager.h"
+#include "Presentation/UI/GKitScreenRegistry.h"
+#include "Subsystems/AssetEditorSubsystem.h"
+#include "Styling/AppStyle.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Layout/SExpandableArea.h"
+#include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SWidgetSwitcher.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
+
+#if WITH_GKIT_MCP
+#include "IModelContextProtocolModule.h"
+#include "ModelContextProtocolServer.h"
+#include "ModelContextProtocolSettings.h"
+#endif
+
+DEFINE_LOG_CATEGORY_STATIC(LogGKitDevTools, Log, All);
+
+namespace
+{
+	FText GetRouteLabel(const FGKitScreenRoute& Route)
+	{
+		const FString RouteTag = Route.Route.ToString();
+		const FString GeneratedTagLabel = RouteTag.Replace(TEXT("."), TEXT("-"));
+		FString Label = Route.DisplayName;
+		if (Label.IsEmpty()
+			|| Label.Equals(RouteTag, ESearchCase::IgnoreCase)
+			|| Label.Equals(GeneratedTagLabel, ESearchCase::IgnoreCase))
+		{
+			int32 LastSeparatorIndex = INDEX_NONE;
+			Label = RouteTag.FindLastChar(TEXT('.'), LastSeparatorIndex)
+				? RouteTag.RightChop(LastSeparatorIndex + 1)
+				: RouteTag;
+		}
+		return FText::FromString(Label);
+	}
+
+#if WITH_GKIT_MCP
+	bool IsMCPPluginEnabled()
+	{
+		const TSharedPtr<IPlugin> MCPPlugin = IPluginManager::Get().FindPlugin(TEXT("ModelContextProtocol"));
+		return MCPPlugin.IsValid() && MCPPlugin->IsEnabled();
+	}
+
+	IModelContextProtocolModule* GetLoadedMCPModule()
+	{
+		return IModelContextProtocolModule::Get();
+	}
+
+	const FModelContextProtocolServer* GetMCPServer()
+	{
+		if (IModelContextProtocolModule* MCP = GetLoadedMCPModule())
+		{
+			return MCP->GetServer();
+		}
+		return nullptr;
+	}
+#endif
+}
+
+void SGKitDevPanel::Construct(const FArguments& InArgs)
+{
+	ChildSlot
+	[
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(12, 8, 12, 4))
+		[
+			SNew(STextBlock)
+			.Text(FText::FromString(TEXT("GKit Dev Tools")))
+			.Font(FAppStyle::Get().GetFontStyle("HeadingSmall"))
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(12, 4, 12, 8))
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)[MakeTabButton(FText::FromString(TEXT("General")), ETab::General)]
+			+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)[MakeTabButton(FText::FromString(TEXT("UI")), ETab::UI)]
+			+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)[MakeTabButton(FText::FromString(TEXT("MCP")), ETab::MCP)]
+		]
+		+ SVerticalBox::Slot().FillHeight(1.0f).Padding(FMargin(8, 0, 8, 8))
+		[
+			SAssignNew(TabSwitcher, SWidgetSwitcher)
+			+ SWidgetSwitcher::Slot()[BuildGeneralTab()]
+			+ SWidgetSwitcher::Slot()[BuildUITab()]
+			+ SWidgetSwitcher::Slot()[BuildMCPTab()]
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(12, 0, 12, 8))
+		[
+			SNew(STextBlock)
+			.Text(this, &SGKitDevPanel::GetLastActionMessage)
+			.AutoWrapText(true)
+		]
+	];
+	TabSwitcher->SetActiveWidgetIndex(static_cast<int32>(ActiveTab));
+}
+
+TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
+{
+	return SNew(SScrollBox)
+		+ SScrollBox::Slot().Padding(4)
+		[
+			SNew(SVerticalBox)
+			+ SVerticalBox::Slot().AutoHeight().Padding(2)
+			[
+				MakeExpandableSection(
+					FText::FromString(TEXT("Application")),
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Open Active Application Config")),
+							FText::FromString(TEXT("Open the Application Config active in PIE, or the project default when PIE is not running.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenApplicationConfigClicked))
+					]
+				)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(2)
+			[
+				MakeExpandableSection(
+					FText::FromString(TEXT("Maps")),
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+						[
+							MakeActionButton(FText::FromString(TEXT("Load Frontend Map")), FText::FromString(TEXT("Load the configured Frontend map in Unreal Editor. This does not start game travel or PIE.")), FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenFrontendMapClicked))
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+						[
+							MakeActionButton(FText::FromString(TEXT("Load Loading Map")), FText::FromString(TEXT("Load the configured Loading map in Unreal Editor. This does not start game travel or PIE.")), FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenLoadingMapClicked))
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(FText::FromString(TEXT("Load Default Gameplay Map")), FText::FromString(TEXT("Load the configured default Gameplay map in Unreal Editor. This does not start game travel or PIE.")), FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenDefaultGameMapClicked))
+					]
+				)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(2)
+			[
+				MakeExpandableSection(
+					FText::FromString(TEXT("Project Settings")),
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Open GameKit Project Settings")),
+							FText::FromString(TEXT("Open the existing GameKit Framework section in Project Settings.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenProjectSettingsClicked))
+					],
+					true)
+			]
+		];
+}
+
+TSharedRef<SWidget> SGKitDevPanel::BuildUITab()
+{
+	TSharedRef<SVerticalBox> TabContent = SNew(SVerticalBox);
+	TSharedRef<SVerticalBox> RegistryContent = SNew(SVerticalBox);
+	RegistryContent->AddSlot().AutoHeight().Padding(2)
+	[
+		MakeActionButton(
+			FText::FromString(TEXT("Open Screen Registry")),
+			FText::FromString(TEXT("Open the Screen Registry assigned to the active Application Config.")),
+			FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenScreenRegistryClicked))
+	];
+	TabContent->AddSlot().AutoHeight().Padding(2)
+	[
+		MakeExpandableSection(FText::FromString(TEXT("UI Screen Registry")), RegistryContent)
+	];
+
+	TSharedRef<SHorizontalBox> RootButtons = SNew(SHorizontalBox);
+	RootButtons->AddSlot().FillWidth(1.0f).Padding(2)
+	[
+		MakeActionButton(FText::FromString(TEXT("Open Frontend UI Root Blueprint")), FText::FromString(TEXT("Open the FrontendUIRootClass assigned to the active Application Config.")), FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenFrontendRootClicked))
+	];
+	RootButtons->AddSlot().FillWidth(1.0f).Padding(2)
+	[
+		MakeActionButton(FText::FromString(TEXT("Open Gameplay UI Root Blueprint")), FText::FromString(TEXT("Open the GameUIRootClass assigned to the active Application Config.")), FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenGameRootClicked))
+	];
+	TSharedRef<SVerticalBox> RootContent = SNew(SVerticalBox);
+	RootContent->AddSlot().AutoHeight().Padding(2)[RootButtons];
+	TabContent->AddSlot().AutoHeight().Padding(2)
+	[
+		MakeExpandableSection(FText::FromString(TEXT("UI Root Blueprints")), RootContent)
+	];
+
+	TSharedRef<SHorizontalBox> PresentationButtons = SNew(SHorizontalBox);
+	PresentationButtons->AddSlot().FillWidth(1.0f).Padding(2)
+	[
+		MakeActionButton(FText::FromString(TEXT("Open Transition Overlay Blueprint")), FText::FromString(TEXT("Open the TransitionOverlayClass assigned to the active Application Config.")), FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenTransitionOverlayClicked))
+	];
+	PresentationButtons->AddSlot().FillWidth(1.0f).Padding(2)
+	[
+		MakeActionButton(FText::FromString(TEXT("Open Loading Presentation Blueprint")), FText::FromString(TEXT("Open the LoadingPresentationClass assigned to the active Application Config.")), FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenLoadingPresentationClicked))
+	];
+	TSharedRef<SVerticalBox> PresentationContent = SNew(SVerticalBox);
+	PresentationContent->AddSlot().AutoHeight().Padding(2)[PresentationButtons];
+	TabContent->AddSlot().AutoHeight().Padding(2)
+	[
+		MakeExpandableSection(FText::FromString(TEXT("Transition and Loading Blueprints")), PresentationContent)
+	];
+
+	TabContent->AddSlot().AutoHeight().Padding(2)
+	[
+		MakeExpandableSection(FText::FromString(TEXT("Window Routes")), BuildRouteShortcuts())
+	];
+
+	return SNew(SScrollBox)
+		+ SScrollBox::Slot().Padding(4)[TabContent];
+}
+
+TSharedRef<SWidget> SGKitDevPanel::BuildMCPTab()
+{
+	TSharedRef<SVerticalBox> ServerContent = SNew(SVerticalBox);
+	ServerContent->AddSlot().AutoHeight().Padding(4)
+	[
+		SNew(STextBlock).Text(this, &SGKitDevPanel::GetMCPStatusText)
+	];
+	ServerContent->AddSlot().AutoHeight().Padding(4)
+	[
+		SNew(STextBlock).Text(this, &SGKitDevPanel::GetMCPPortText)
+	];
+
+	TSharedRef<SHorizontalBox> ServerButtons = SNew(SHorizontalBox);
+	ServerButtons->AddSlot().FillWidth(1.0f).Padding(2)
+	[
+		SNew(SButton)
+		.ToolTipText(FText::FromString(TEXT("Start the Unreal MCP server using its configured port and URL path.")))
+		.IsEnabled(this, &SGKitDevPanel::CanStartMCP)
+		.OnClicked(FOnClicked::CreateSP(this, &SGKitDevPanel::OnStartMCPClicked))
+		[
+			SNew(STextBlock).Text(FText::FromString(TEXT("Start MCP Server"))).Justification(ETextJustify::Center)
+		]
+	];
+	ServerButtons->AddSlot().FillWidth(1.0f).Padding(2)
+	[
+		SNew(SButton)
+		.ToolTipText(FText::FromString(TEXT("Stop the running Unreal MCP server.")))
+		.IsEnabled(this, &SGKitDevPanel::CanStopMCP)
+		.OnClicked(FOnClicked::CreateSP(this, &SGKitDevPanel::OnStopMCPClicked))
+		[
+			SNew(STextBlock).Text(FText::FromString(TEXT("Stop MCP Server"))).Justification(ETextJustify::Center)
+		]
+	];
+	ServerContent->AddSlot().AutoHeight().Padding(2)[ServerButtons];
+
+	TSharedRef<SVerticalBox> TabContent = SNew(SVerticalBox);
+	TabContent->AddSlot().AutoHeight().Padding(2)
+	[
+		MakeExpandableSection(FText::FromString(TEXT("MCP Server")), ServerContent)
+	];
+
+	return SNew(SScrollBox)
+		+ SScrollBox::Slot().Padding(4)[TabContent];
+}
+
+TSharedRef<SWidget> SGKitDevPanel::MakeTabButton(const FText& Label, ETab Tab)
+{
+	return SNew(SCheckBox)
+		.Style(FAppStyle::Get(), "ToggleButtonCheckbox")
+		.ToolTipText(FText::Format(FText::FromString(TEXT("Show {0} tools.")), Label))
+		.IsChecked_Lambda([this, Tab]() { return GetTabCheckState(Tab); })
+		.OnCheckStateChanged_Lambda([this, Tab](const ECheckBoxState NewState) { OnTabCheckStateChanged(NewState, Tab); })
+		.Padding(FMargin(8, 4))
+		.HAlign(HAlign_Center)
+		[
+			SNew(STextBlock).Text(Label).Justification(ETextJustify::Center)
+		];
+}
+
+TSharedRef<SWidget> SGKitDevPanel::MakeExpandableSection(const FText& Title, TSharedRef<SWidget> Content, const bool bInitiallyCollapsed) const
+{
+	return SNew(SExpandableArea)
+		.AreaTitle(Title)
+		.AreaTitleFont(FAppStyle::Get().GetFontStyle("NormalFontBold"))
+		.BorderImage(FAppStyle::Get().GetBrush("DetailsView.CategoryTop"))
+		.HeaderPadding(FMargin(8, 5))
+		.Padding(FMargin(8, 6))
+		.InitiallyCollapsed(bInitiallyCollapsed)
+		.BodyContent()
+		[
+			Content
+		];
+}
+
+TSharedRef<SWidget> SGKitDevPanel::MakeActionButton(const FText& Label, const FText& ToolTip, FOnClicked OnClicked) const
+{
+	return SNew(SButton)
+		.OnClicked(OnClicked)
+		.HAlign(HAlign_Fill)
+		.ContentPadding(FMargin(8, 5))
+		.ToolTipText(ToolTip)
+		[
+			SNew(STextBlock).Text(Label).Justification(ETextJustify::Center).AutoWrapText(true)
+		];
+}
+
+ECheckBoxState SGKitDevPanel::GetTabCheckState(const ETab Tab) const
+{
+	return ActiveTab == Tab ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+}
+
+void SGKitDevPanel::OnTabCheckStateChanged(const ECheckBoxState NewState, const ETab Tab)
+{
+	if (NewState == ECheckBoxState::Checked)
+	{
+		ActiveTab = Tab;
+		if (TabSwitcher.IsValid())
+		{
+			TabSwitcher->SetActiveWidgetIndex(static_cast<int32>(Tab));
+		}
+	}
+}
+
+UGKitApplicationConfig* SGKitDevPanel::ResolveApplicationConfig() const
+{
+	if (GEditor)
+	{
+		if (const FWorldContext* PIEContext = GEditor->GetPIEWorldContext())
+		{
+			if (UGameInstance* GameInstance = PIEContext->OwningGameInstance)
+			{
+				if (UGKitApplicationSubsystem* Application = GameInstance->GetSubsystem<UGKitApplicationSubsystem>())
+				{
+					if (UGKitApplicationConfig* ActiveConfig = Application->GetApplicationConfig())
+					{
+						return ActiveConfig;
+					}
+				}
+			}
+		}
+	}
+
+	return UGKitApplicationConfigLibrary::LoadDefaultApplicationConfig();
+}
+
+TSharedRef<SWidget> SGKitDevPanel::BuildRouteShortcuts()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	if (!IsValid(Config) || Config->ScreenRegistry.IsNull())
+	{
+		return SNew(STextBlock).Text(FText::FromString(TEXT("No Screen Registry is assigned in the active Application Config.")));
+	}
+
+	UGKitScreenRegistry* Registry = Config->ScreenRegistry.LoadSynchronous();
+	if (!IsValid(Registry))
+	{
+		return SNew(STextBlock).Text(FText::FromString(TEXT("The configured Screen Registry could not be loaded.")));
+	}
+
+	TSharedRef<SVerticalBox> RouteButtons = SNew(SVerticalBox);
+	int32 AddedRouteCount = 0;
+	for (const FGKitScreenRoute& Route : Registry->Routes)
+	{
+		if (Route.WindowClass.IsNull())
+		{
+			continue;
+		}
+
+		const FString RouteTag = Route.Route.ToString();
+		const FText RouteLabel = GetRouteLabel(Route);
+		const FText ButtonText = FText::Format(FText::FromString(TEXT("Open {0} Window Blueprint")), RouteLabel);
+		const FText ToolTip = FText::Format(
+			FText::FromString(TEXT("Open the Widget Blueprint assigned to route {0}.")),
+			FText::FromString(Route.Route.ToString()));
+		RouteButtons->AddSlot().AutoHeight().Padding(2)
+		[
+			MakeActionButton(ButtonText, ToolTip, FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenRouteClicked, RouteTag))
+		];
+		++AddedRouteCount;
+	}
+
+	if (AddedRouteCount == 0)
+	{
+		RouteButtons->AddSlot().AutoHeight().Padding(4)
+		[
+			SNew(STextBlock).Text(FText::FromString(TEXT("No Window routes with assigned classes.")))
+		];
+	}
+
+	return RouteButtons;
+}
+
+bool SGKitDevPanel::OpenAsset(UObject* Asset, const FText& Description)
+{
+	if (!IsValid(Asset))
+	{
+		ReportAction(FText::Format(FText::FromString(TEXT("{0} is not assigned or could not be loaded.")), Description), false);
+		return false;
+	}
+
+	const FString AssetPath = Asset->GetPathName();
+	UAssetEditorSubsystem* AssetEditor = GEditor ? GEditor->GetEditorSubsystem<UAssetEditorSubsystem>() : nullptr;
+	if (!AssetEditor || !AssetEditor->OpenEditorForAsset(Asset))
+	{
+		ReportAction(FText::Format(FText::FromString(TEXT("Could not open {0}: {1}")), Description, FText::FromString(AssetPath)), false);
+		return false;
+	}
+
+	ReportAction(FText::Format(FText::FromString(TEXT("Opened {0}: {1}")), Description, FText::FromString(AssetPath)), true);
+	return true;
+}
+
+bool SGKitDevPanel::OpenSoftAsset(const FSoftObjectPath& AssetPath, const FText& Description)
+{
+	if (AssetPath.IsNull())
+	{
+		ReportAction(FText::Format(FText::FromString(TEXT("{0} is not assigned.")), Description), false);
+		return false;
+	}
+	return OpenAsset(AssetPath.TryLoad(), Description);
+}
+
+bool SGKitDevPanel::OpenBlueprintClass(const FSoftObjectPath& ClassPath, const FText& Description)
+{
+	if (ClassPath.IsNull())
+	{
+		ReportAction(FText::Format(FText::FromString(TEXT("{0} is not assigned.")), Description), false);
+		return false;
+	}
+
+	UClass* WidgetClass = Cast<UClass>(ClassPath.TryLoad());
+	UBlueprint* Blueprint = WidgetClass ? Cast<UBlueprint>(WidgetClass->ClassGeneratedBy) : nullptr;
+	if (!Blueprint)
+	{
+		ReportAction(FText::Format(FText::FromString(TEXT("{0} does not refer to an editable Widget Blueprint.")), Description), false);
+		return false;
+	}
+	return OpenAsset(Blueprint, Description);
+}
+
+void SGKitDevPanel::ReportAction(const FText& Message, const bool bSuccess)
+{
+	LastActionMessage = Message;
+	if (bSuccess)
+	{
+		UE_LOG(LogGKitDevTools, Display, TEXT("%s"), *Message.ToString());
+	}
+	else
+	{
+		UE_LOG(LogGKitDevTools, Warning, TEXT("%s"), *Message.ToString());
+	}
+}
+
+FReply SGKitDevPanel::OnOpenApplicationConfigClicked()
+{
+	OpenAsset(ResolveApplicationConfig(), FText::FromString(TEXT("Application Config")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenScreenRegistryClicked()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	OpenSoftAsset(Config ? Config->ScreenRegistry.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Screen Registry")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenFrontendMapClicked()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	OpenSoftAsset(Config ? Config->FrontendMap.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Frontend Map")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenLoadingMapClicked()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	OpenSoftAsset(Config ? Config->LoadingMap.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Loading Map")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenDefaultGameMapClicked()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	OpenSoftAsset(Config ? Config->DefaultGameMap.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Default Gameplay Map")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenFrontendRootClicked()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	OpenBlueprintClass(Config ? Config->FrontendUIRootClass.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Application UI Root")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenGameRootClicked()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	OpenBlueprintClass(Config ? Config->GameUIRootClass.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Game UI Root")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenTransitionOverlayClicked()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	OpenBlueprintClass(Config ? Config->TransitionOverlayClass.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Transition Overlay")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenLoadingPresentationClicked()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	OpenBlueprintClass(Config ? Config->LoadingPresentationClass.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Loading Presentation")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenRouteClicked(FString RouteTag)
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	UGKitScreenRegistry* Registry = Config && !Config->ScreenRegistry.IsNull()
+		? Config->ScreenRegistry.LoadSynchronous()
+		: nullptr;
+	const FGameplayTag RouteGameplayTag = FGameplayTag::RequestGameplayTag(FName(*RouteTag), false);
+	FGKitScreenRoute Route;
+	if (!Registry || !Registry->FindRoute(RouteGameplayTag, Route))
+	{
+		ReportAction(FText::Format(FText::FromString(TEXT("Route {0} is no longer present in the active Screen Registry.")), FText::FromString(RouteTag)), false);
+		return FReply::Handled();
+	}
+
+	OpenBlueprintClass(Route.WindowClass.ToSoftObjectPath(), FText::Format(FText::FromString(TEXT("Window Blueprint: {0}")), GetRouteLabel(Route)));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenProjectSettingsClicked()
+{
+	ISettingsModule* Settings = FModuleManager::LoadModulePtr<ISettingsModule>(TEXT("Settings"));
+	if (!Settings)
+	{
+		ReportAction(FText::FromString(TEXT("Project Settings module is unavailable.")), false);
+		return FReply::Handled();
+	}
+
+	const UGKitProjectSettings* ProjectSettings = GetDefault<UGKitProjectSettings>();
+	Settings->ShowViewer(TEXT("Project"), ProjectSettings->GetCategoryName(), ProjectSettings->GetSectionName());
+	ReportAction(FText::FromString(TEXT("Opened GameKit Framework Project Settings.")), true);
+	return FReply::Handled();
+}
+
+FText SGKitDevPanel::GetMCPStatusText() const
+{
+#if WITH_GKIT_MCP
+	if (!IPluginManager::Get().FindPlugin(TEXT("ModelContextProtocol")))
+	{
+		return FText::FromString(TEXT("Status: Unreal MCP plugin is not installed."));
+	}
+	if (!IsMCPPluginEnabled())
+	{
+		return FText::FromString(TEXT("Status: Unreal MCP plugin is installed but disabled."));
+	}
+	const FModelContextProtocolServer* Server = GetMCPServer();
+	if (!Server)
+	{
+		return FText::FromString(TEXT("Status: MCP module is available; server is stopped."));
+	}
+	return FText::FromString(FString::Printf(TEXT("Status: %s"), Server->IsServerRunning() ? TEXT("Running") : TEXT("Stopped")));
+#else
+	return FText::FromString(TEXT("Status: Unreal MCP is not enabled for this project build."));
+#endif
+}
+
+FText SGKitDevPanel::GetMCPPortText() const
+{
+#if WITH_GKIT_MCP
+	if (!IPluginManager::Get().FindPlugin(TEXT("ModelContextProtocol")) || !IsMCPPluginEnabled())
+	{
+		return FText::FromString(TEXT("Port: unavailable"));
+	}
+	if (const FModelContextProtocolServer* Server = GetMCPServer(); Server && Server->IsServerRunning())
+	{
+		return FText::FromString(FString::Printf(TEXT("Port: %u (active)"), Server->GetServerPort()));
+	}
+	if (!FModuleManager::Get().IsModuleLoaded(TEXT("ModelContextProtocolEngine")))
+	{
+		return FText::FromString(TEXT("Port: MCP settings module is not loaded"));
+	}
+	return FText::FromString(FString::Printf(TEXT("Port: %u (configured)"), UE::ModelContextProtocol::GetServerPortNumber()));
+#else
+	return FText::FromString(TEXT("Port: unavailable"));
+#endif
+}
+
+bool SGKitDevPanel::CanStartMCP() const
+{
+#if WITH_GKIT_MCP
+	if (!IsMCPPluginEnabled())
+	{
+		return false;
+	}
+	const FModelContextProtocolServer* Server = GetMCPServer();
+	return !Server || !Server->IsServerRunning();
+#else
+	return false;
+#endif
+}
+
+bool SGKitDevPanel::CanStopMCP() const
+{
+#if WITH_GKIT_MCP
+	const FModelContextProtocolServer* Server = GetMCPServer();
+	return IsMCPPluginEnabled() && Server && Server->IsServerRunning();
+#else
+	return false;
+#endif
+}
+
+FReply SGKitDevPanel::OnStartMCPClicked()
+{
+#if WITH_GKIT_MCP
+	if (!IsMCPPluginEnabled())
+	{
+		ReportAction(FText::FromString(TEXT("Enable Unreal MCP in Edit > Plugins before starting its server.")), false);
+		return FReply::Handled();
+	}
+
+	IModelContextProtocolModule* MCP = GetLoadedMCPModule();
+	if (!MCP)
+	{
+		MCP = FModuleManager::Get().LoadModulePtr<IModelContextProtocolModule>(TEXT("ModelContextProtocol"));
+	}
+	if (!MCP)
+	{
+		ReportAction(FText::FromString(TEXT("Unreal MCP module could not be loaded.")), false);
+		return FReply::Handled();
+	}
+
+	if (FModelContextProtocolServer* ExistingServer = MCP->GetServer(); ExistingServer && ExistingServer->IsServerRunning())
+	{
+		ReportAction(FText::FromString(TEXT("Unreal MCP server is already running; no second server was started.")), true);
+		return FReply::Handled();
+	}
+
+	const uint32 Port = UE::ModelContextProtocol::GetServerPortNumber();
+	const FString UrlPath = UE::ModelContextProtocol::GetServerUrlPath();
+	MCP->StartServer(Port, UrlPath);
+	const FModelContextProtocolServer* Server = MCP->GetServer();
+	ReportAction(Server && Server->IsServerRunning()
+		? FText::Format(FText::FromString(TEXT("Unreal MCP server is running on port {0}.")), FText::AsNumber(Server->GetServerPort()))
+		: FText::FromString(TEXT("Unreal MCP server start was not confirmed.")), Server && Server->IsServerRunning());
+#else
+	ReportAction(FText::FromString(TEXT("Unreal MCP is not available in this project build.")), false);
+#endif
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnStopMCPClicked()
+{
+#if WITH_GKIT_MCP
+	if (IModelContextProtocolModule* MCP = GetLoadedMCPModule())
+	{
+		const FModelContextProtocolServer* Server = MCP->GetServer();
+		if (Server && Server->IsServerRunning())
+		{
+			MCP->StopServer();
+			const FModelContextProtocolServer* StoppedServer = MCP->GetServer();
+			ReportAction(!StoppedServer || !StoppedServer->IsServerRunning()
+				? FText::FromString(TEXT("Unreal MCP server stopped."))
+				: FText::FromString(TEXT("Unreal MCP server stop was not confirmed.")), !StoppedServer || !StoppedServer->IsServerRunning());
+			return FReply::Handled();
+		}
+	}
+	ReportAction(FText::FromString(TEXT("Unreal MCP server is not running.")), false);
+#else
+	ReportAction(FText::FromString(TEXT("Unreal MCP is not available in this project build.")), false);
+#endif
+	return FReply::Handled();
+}

@@ -15,6 +15,11 @@
 		{
 			"Name": "NiagaraUIRenderer",
 			"Enabled": true
+		},
+		{
+			"Name": "ModelContextProtocol",
+			"Enabled": false,
+			"Optional": true
 		}
 	],
 	"Modules": [
