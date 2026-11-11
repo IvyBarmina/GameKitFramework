@@ -7,6 +7,7 @@
 class UUserWidget;
 class UWorld;
 class UGKitScreenRegistry;
+class UGKitLoadingPresentationWidget;
 
 UCLASS(BlueprintType)
 class GAMEKITFRAMEWORK_API UGKitApplicationConfig : public UPrimaryDataAsset
@@ -22,7 +23,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Application|Loading")
 	TSoftObjectPtr<UWorld> LoadingMap;
 
-	/** Main gameplay map. */
+	/** Starting map for New Game. Explicit travel may target any gameplay map. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Application")
 	TSoftObjectPtr<UWorld> DefaultGameMap;
 
@@ -37,6 +38,9 @@ public:
 	/** Full-viewport transition overlay widget. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Application|Loading")
 	TSoftClassPtr<UUserWidget> TransitionOverlayClass;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Application|Loading")
+	TSoftClassPtr<UGKitLoadingPresentationWidget> LoadingPresentationClass;
 
 	/** Authored route table for CommonUI Window and Modal screens. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Presentation|UI Flow")

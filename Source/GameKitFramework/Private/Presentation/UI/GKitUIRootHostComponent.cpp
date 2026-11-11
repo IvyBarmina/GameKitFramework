@@ -92,11 +92,17 @@ bool UGKitUIRootHostComponent::ResolveRootClass(const EGKitUIRootMode Mode, TSub
 
 void UGKitUIRootHostComponent::ReleaseActiveUIRoot()
 {
-	if (ActiveUIRoot)
+	UGKitUIRootWidget* ReleasedRoot = ActiveUIRoot;
+	ActiveUIRoot = nullptr;
+	if (IsValid(ReleasedRoot))
 	{
-		ActiveUIRoot->RemoveFromParent();
-		ActiveUIRoot = nullptr;
+		ReleasedRoot->RemoveFromParent();
 	}
+}
+
+void UGKitUIRootHostComponent::ReleaseUIRoot()
+{
+	ReleaseActiveUIRoot();
 }
 
 void UGKitUIRootHostComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)

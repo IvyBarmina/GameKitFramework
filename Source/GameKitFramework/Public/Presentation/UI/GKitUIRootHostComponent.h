@@ -37,6 +37,10 @@ public:
 	UFUNCTION(BlueprintPure, Category="GKit|UI|Root Host")
 	UGKitUIRootWidget* GetActiveUIRoot() const { return ActiveUIRoot; }
 
+	/** Releases this world's Root and its authored layer registrations. Safe to call repeatedly. */
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root Host")
+	void ReleaseUIRoot();
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|UI|Root Host")
 	TSubclassOf<UGKitUIRootWidget> UIRootClassOverride;
 
