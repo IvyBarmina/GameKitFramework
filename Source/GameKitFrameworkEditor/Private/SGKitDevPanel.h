@@ -4,6 +4,7 @@
 #include "Widgets/SCompoundWidget.h"
 
 class UGKitApplicationConfig;
+class UGKitInputProfile;
 class SWidgetSwitcher;
 class UWorld;
 
@@ -24,6 +25,7 @@ public:
 
 private:
 	UGKitApplicationConfig* ResolveApplicationConfig() const;
+	UGKitInputProfile* ResolveInputProfile() const;
 	TSharedRef<SWidget> BuildRouteShortcuts();
 	TSharedRef<SWidget> BuildGeneralTab();
 	TSharedRef<SWidget> BuildUITab();
@@ -49,6 +51,12 @@ private:
 	FReply OnOpenLoadingPresentationClicked();
 	FReply OnOpenRouteClicked(FString RouteTag);
 	FReply OnOpenProjectSettingsClicked();
+	FReply OnOpenInputProfileClicked();
+	FReply OnOpenGameplayMappingContextClicked();
+	FReply OnOpenUIMappingContextClicked();
+	FReply OnOpenLoadingMappingContextClicked();
+	FReply OnOpenInspectMappingContextClicked();
+	FReply OnOpenCommonInputDataClicked();
 	FReply OnStartMCPClicked();
 	FReply OnStopMCPClicked();
 

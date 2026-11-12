@@ -4,6 +4,7 @@
 #include "Application/Configuration/GKitApplicationConfig.h"
 #include "Application/Configuration/GKitApplicationConfigLibrary.h"
 #include "Application/Configuration/GKitProjectSettings.h"
+#include "Input/GKitInputProfile.h"
 #include "Engine/Blueprint.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
@@ -163,6 +164,64 @@ TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
 							FText::FromString(TEXT("Open the existing GameKit Framework section in Project Settings.")),
 							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenProjectSettingsClicked))
 					],
+					true)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(2)
+			[
+				MakeExpandableSection(
+					FText::FromString(TEXT("Input Configuration")),
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Open Input Profile")),
+							FText::FromString(TEXT("Open the DefaultInputProfile assigned to the active Application Config.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenInputProfileClicked))
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+						[
+							MakeActionButton(
+								FText::FromString(TEXT("Open Gameplay Mapping Context")),
+								FText::FromString(TEXT("Open the GameplayMappingContext assigned to the active Input Profile.")),
+								FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenGameplayMappingContextClicked))
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+						[
+							MakeActionButton(
+								FText::FromString(TEXT("Open UI Mapping Context")),
+								FText::FromString(TEXT("Open the UIMappingContext assigned to the active Input Profile.")),
+								FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenUIMappingContextClicked))
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+						[
+							MakeActionButton(
+								FText::FromString(TEXT("Open Loading Mapping Context")),
+								FText::FromString(TEXT("Open the LoadingMappingContext assigned to the active Input Profile.")),
+								FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenLoadingMappingContextClicked))
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+						[
+							MakeActionButton(
+								FText::FromString(TEXT("Open Inspect Mapping Context")),
+								FText::FromString(TEXT("Open the InspectMappingContext assigned to the active Input Profile.")),
+								FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenInspectMappingContextClicked))
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Open Common Input Data")),
+							FText::FromString(TEXT("Open the CommonInputDataClass assigned to the active Input Profile.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenCommonInputDataClicked))
+					]
+					,
 					true)
 			]
 		];
@@ -348,6 +407,14 @@ UGKitApplicationConfig* SGKitDevPanel::ResolveApplicationConfig() const
 	}
 
 	return UGKitApplicationConfigLibrary::LoadDefaultApplicationConfig();
+}
+
+UGKitInputProfile* SGKitDevPanel::ResolveInputProfile() const
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	return IsValid(Config) && !Config->DefaultInputProfile.IsNull()
+		? Config->DefaultInputProfile.LoadSynchronous()
+		: nullptr;
 }
 
 TSharedRef<SWidget> SGKitDevPanel::BuildRouteShortcuts()
@@ -550,6 +617,48 @@ FReply SGKitDevPanel::OnOpenProjectSettingsClicked()
 	const UGKitProjectSettings* ProjectSettings = GetDefault<UGKitProjectSettings>();
 	Settings->ShowViewer(TEXT("Project"), ProjectSettings->GetCategoryName(), ProjectSettings->GetSectionName());
 	ReportAction(FText::FromString(TEXT("Opened GameKit Framework Project Settings.")), true);
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenInputProfileClicked()
+{
+	UGKitApplicationConfig* Config = ResolveApplicationConfig();
+	OpenSoftAsset(Config ? Config->DefaultInputProfile.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Default Input Profile")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenGameplayMappingContextClicked()
+{
+	UGKitInputProfile* Profile = ResolveInputProfile();
+	OpenSoftAsset(Profile ? Profile->GameplayMappingContext.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Gameplay Mapping Context")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenUIMappingContextClicked()
+{
+	UGKitInputProfile* Profile = ResolveInputProfile();
+	OpenSoftAsset(Profile ? Profile->UIMappingContext.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("UI Mapping Context")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenLoadingMappingContextClicked()
+{
+	UGKitInputProfile* Profile = ResolveInputProfile();
+	OpenSoftAsset(Profile ? Profile->LoadingMappingContext.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Loading Mapping Context")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenInspectMappingContextClicked()
+{
+	UGKitInputProfile* Profile = ResolveInputProfile();
+	OpenSoftAsset(Profile ? Profile->InspectMappingContext.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Inspect Mapping Context")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenCommonInputDataClicked()
+{
+	UGKitInputProfile* Profile = ResolveInputProfile();
+	OpenBlueprintClass(Profile ? Profile->CommonInputDataClass.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Common Input Data")));
 	return FReply::Handled();
 }
 

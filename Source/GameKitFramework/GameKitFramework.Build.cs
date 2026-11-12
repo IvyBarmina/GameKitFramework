@@ -15,7 +15,9 @@ public class GameKitFramework : ModuleRules
 			"UMG",
 			"CommonUI",
 			"CommonInput",
-			"GameplayTags"
+			"GameplayTags",
+			"EnhancedInput",
+			"InputCore"
 		});
 	}
 }

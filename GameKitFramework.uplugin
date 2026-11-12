@@ -13,6 +13,10 @@
 			"Enabled": true
 		},
 		{
+			"Name": "EnhancedInput",
+			"Enabled": true
+		},
+		{
 			"Name": "NiagaraUIRenderer",
 			"Enabled": true
 		},

@@ -8,6 +8,7 @@ class UUserWidget;
 class UWorld;
 class UGKitScreenRegistry;
 class UGKitLoadingPresentationWidget;
+class UGKitInputProfile;
 
 UCLASS(BlueprintType)
 class GAMEKITFRAMEWORK_API UGKitApplicationConfig : public UPrimaryDataAsset
@@ -45,6 +46,10 @@ public:
 	/** Authored route table for CommonUI Window and Modal screens. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Presentation|UI Flow")
 	TSoftObjectPtr<UGKitScreenRegistry> ScreenRegistry;
+
+	/** Optional Enhanced Input and CommonInput defaults consumed by the future Input Router. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input")
+	TSoftObjectPtr<UGKitInputProfile> DefaultInputProfile;
 
 	virtual FPrimaryAssetId GetPrimaryAssetId() const override
 	{
