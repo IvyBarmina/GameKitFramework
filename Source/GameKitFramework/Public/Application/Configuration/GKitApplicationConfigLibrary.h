@@ -12,6 +12,6 @@ class GAMEKITFRAMEWORK_API UGKitApplicationConfigLibrary : public UBlueprintFunc
 
 public:
 	/** Explicitly loads the configured Application Config. Returns nullptr if it is unassigned or cannot load. */
-	UFUNCTION(BlueprintCallable, Category="GameKit|Configuration", meta=(DisplayName="Load Default Application Config"))
+	UFUNCTION(BlueprintCallable, Category="GKit", meta=(DisplayName="Load Default Application Config"))
 	static UGKitApplicationConfig* LoadDefaultApplicationConfig();
 };

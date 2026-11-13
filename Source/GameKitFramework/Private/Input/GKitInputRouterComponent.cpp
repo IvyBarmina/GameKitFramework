@@ -1,0 +1,476 @@
+#include "Input/GKitInputRouterComponent.h"
+
+#include "Application/Configuration/GKitApplicationConfig.h"
+#include "Application/Configuration/GKitApplicationConfigLibrary.h"
+#include "Application/Configuration/GKitProjectSettings.h"
+#include "Input/GKitInputProfile.h"
+#include "Engine/GameInstance.h"
+#include "Engine/LocalPlayer.h"
+#include "EnhancedInputSubsystems.h"
+#include "GameFramework/PlayerController.h"
+#include "InputMappingContext.h"
+#include "Presentation/UI/GKitUIFlowSubsystem.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogGKitInputRouter, Log, All);
+
+UGKitInputRouterComponent::UGKitInputRouterComponent()
+{
+	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.TickInterval = 0.25f;
+}
+
+void UGKitInputRouterComponent::BeginPlay()
+{
+	Super::BeginPlay();
+
+	if (APlayerController* PlayerController = GetLocalPlayerController())
+	{
+		bPreviousShowMouseCursor = PlayerController->bShowMouseCursor;
+		bPreviousEnableClickEvents = PlayerController->bEnableClickEvents;
+		bPreviousEnableMouseOverEvents = PlayerController->bEnableMouseOverEvents;
+		bCapturedControllerInputState = true;
+		PlayerController->OnPossessedPawnChanged.AddUniqueDynamic(this, &ThisClass::HandlePossessedPawnChanged);
+	}
+
+	BindApplicationSubsystem();
+	BindLocalPlayerSubsystems();
+	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::TickComponent(
+	const float DeltaTime,
+	const ELevelTick TickType,
+	FActorComponentTickFunction* ThisTickFunction)
+{
+	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+
+	APlayerController* PlayerController = Cast<APlayerController>(GetOwner());
+	ULocalPlayer* CurrentLocalPlayer = PlayerController && PlayerController->IsLocalController()
+		? PlayerController->GetLocalPlayer()
+		: nullptr;
+	if (CurrentLocalPlayer != CachedLocalPlayer.Get())
+	{
+		RefreshInputRouting();
+	}
+}
+
+void UGKitInputRouterComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (bHasPublishedAvailability)
+	{
+		SetAvailability(false, false);
+	}
+
+	if (UGKitApplicationSubsystem* Application = ApplicationSubsystem.Get())
+	{
+		Application->OnApplicationPhaseChanged.RemoveDynamic(this, &ThisClass::HandleApplicationPhaseChanged);
+	}
+	if (UGKitUIFlowSubsystem* UIFlow = UIFlowSubsystem.Get())
+	{
+		UIFlow->OnEffectivePolicyChanged.RemoveDynamic(this, &ThisClass::HandleEffectivePolicyChanged);
+	}
+	if (APlayerController* PlayerController = GetLocalPlayerController())
+	{
+		PlayerController->OnPossessedPawnChanged.RemoveDynamic(this, &ThisClass::HandlePossessedPawnChanged);
+	}
+
+	RemoveManagedMappingContexts();
+	RestoreControllerInputState();
+	ApplicationSubsystem.Reset();
+	UIFlowSubsystem.Reset();
+	CachedInputSubsystem.Reset();
+	CachedLocalPlayer.Reset();
+
+	Super::EndPlay(EndPlayReason);
+}
+
+APlayerController* UGKitInputRouterComponent::GetLocalPlayerController() const
+{
+	APlayerController* PlayerController = Cast<APlayerController>(GetOwner());
+	return PlayerController && PlayerController->IsLocalController() ? PlayerController : nullptr;
+}
+
+void UGKitInputRouterComponent::BindApplicationSubsystem()
+{
+	UGKitApplicationSubsystem* CurrentApplication = nullptr;
+	if (APlayerController* PlayerController = GetLocalPlayerController())
+	{
+		if (UGameInstance* GameInstance = PlayerController->GetGameInstance())
+		{
+			CurrentApplication = GameInstance->GetSubsystem<UGKitApplicationSubsystem>();
+		}
+	}
+
+	UGKitApplicationSubsystem* PreviousApplication = ApplicationSubsystem.Get();
+	if (PreviousApplication == CurrentApplication)
+	{
+		return;
+	}
+
+	if (PreviousApplication)
+	{
+		PreviousApplication->OnApplicationPhaseChanged.RemoveDynamic(this, &ThisClass::HandleApplicationPhaseChanged);
+	}
+	ApplicationSubsystem = CurrentApplication;
+	if (CurrentApplication)
+	{
+		CurrentApplication->OnApplicationPhaseChanged.AddUniqueDynamic(this, &ThisClass::HandleApplicationPhaseChanged);
+	}
+}
+
+void UGKitInputRouterComponent::BindLocalPlayerSubsystems()
+{
+	APlayerController* PlayerController = GetLocalPlayerController();
+	ULocalPlayer* CurrentLocalPlayer = PlayerController ? PlayerController->GetLocalPlayer() : nullptr;
+	ULocalPlayer* PreviousLocalPlayer = CachedLocalPlayer.Get();
+	UEnhancedInputLocalPlayerSubsystem* CurrentInputSubsystem = CurrentLocalPlayer
+		? CurrentLocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>()
+		: nullptr;
+	UGKitUIFlowSubsystem* CurrentUIFlow = CurrentLocalPlayer
+		? CurrentLocalPlayer->GetSubsystem<UGKitUIFlowSubsystem>()
+		: nullptr;
+
+	if (PreviousLocalPlayer != CurrentLocalPlayer || CachedInputSubsystem.Get() != CurrentInputSubsystem)
+	{
+		RemoveManagedMappingContexts();
+		CachedLocalPlayer = CurrentLocalPlayer;
+		CachedInputSubsystem = CurrentInputSubsystem;
+	}
+
+	UGKitUIFlowSubsystem* PreviousUIFlow = UIFlowSubsystem.Get();
+	if (PreviousUIFlow != CurrentUIFlow)
+	{
+		if (PreviousUIFlow)
+		{
+			PreviousUIFlow->OnEffectivePolicyChanged.RemoveDynamic(this, &ThisClass::HandleEffectivePolicyChanged);
+		}
+		UIFlowSubsystem = CurrentUIFlow;
+		if (CurrentUIFlow)
+		{
+			CurrentUIFlow->OnEffectivePolicyChanged.AddUniqueDynamic(this, &ThisClass::HandleEffectivePolicyChanged);
+		}
+	}
+}
+
+UGKitInputProfile* UGKitInputRouterComponent::ResolveInputProfile()
+{
+	UGKitApplicationConfig* Config = nullptr;
+	if (UGKitApplicationSubsystem* Application = ApplicationSubsystem.Get())
+	{
+		Config = Application->GetApplicationConfig();
+	}
+	if (!IsValid(Config))
+	{
+		Config = UGKitApplicationConfigLibrary::LoadDefaultApplicationConfig();
+	}
+
+	const auto LoadProfile = [this](const TSoftObjectPtr<UGKitInputProfile>& ProfileReference, const TCHAR* Source) -> UGKitInputProfile*
+	{
+		if (ProfileReference.IsNull())
+		{
+			return nullptr;
+		}
+
+		const FSoftObjectPath ProfilePath = ProfileReference.ToSoftObjectPath();
+		if (ResolvedProfilePath != ProfilePath)
+		{
+			ResolvedProfilePath = ProfilePath;
+			ActiveInputProfile = ProfileReference.LoadSynchronous();
+			if (!IsValid(ActiveInputProfile))
+			{
+				UE_LOG(LogGKitInputRouter, Error, TEXT("Failed to load %s Input Profile '%s'."), Source, *ProfilePath.ToString());
+			}
+		}
+		return ActiveInputProfile;
+	};
+
+	if (Config)
+	{
+		if (UGKitInputProfile* ConfigProfile = LoadProfile(Config->DefaultInputProfile, TEXT("Application Config")))
+		{
+			return ConfigProfile;
+		}
+	}
+
+	const UGKitProjectSettings* Settings = GetDefault<UGKitProjectSettings>();
+	if (Settings)
+	{
+		if (UGKitInputProfile* FallbackProfile = LoadProfile(Settings->DefaultInputProfile, TEXT("GKit default")))
+		{
+			return FallbackProfile;
+		}
+	}
+
+	ActiveInputProfile = nullptr;
+	ResolvedProfilePath.Reset();
+	UE_LOG(LogGKitInputRouter, Error, TEXT("No usable Input Profile is assigned to the Application Config or GKit Project Settings fallback."));
+	return nullptr;
+}
+
+void UGKitInputRouterComponent::RefreshInputRouting()
+{
+	BindApplicationSubsystem();
+	BindLocalPlayerSubsystems();
+
+	APlayerController* PlayerController = GetLocalPlayerController();
+	UEnhancedInputLocalPlayerSubsystem* InputSubsystem = CachedInputSubsystem.Get();
+	if (!PlayerController || !PlayerController->GetLocalPlayer() || !InputSubsystem)
+	{
+		RemoveManagedMappingContexts();
+		SetAvailability(false, false);
+		return;
+	}
+
+	const EGKitApplicationPhase Phase = ApplicationSubsystem.IsValid()
+		? ApplicationSubsystem->GetApplicationPhase()
+		: EGKitApplicationPhase::Boot;
+	const bool bHasFlowStacks = UIFlowSubsystem.IsValid() && UIFlowSubsystem->HasRegisteredStacks();
+	const bool bHasActiveFlowEntry = bHasFlowStacks && UIFlowSubsystem->HasActiveFlowEntry();
+
+	FGKitUIFlowPolicy Policy;
+	Policy.InputMode = EGKitUIFlowInputMode::GameAndUI;
+	Policy.bBlocksWorldInteraction = false;
+	if (UIFlowSubsystem.IsValid())
+	{
+		Policy = UIFlowSubsystem->GetEffectivePolicy();
+	}
+
+	ResolveInputProfile();
+	ReconcileMappingContexts(Phase, Policy, bHasActiveFlowEntry);
+	ApplyCursorVisibility(Phase, Policy, bHasActiveFlowEntry);
+}
+
+void UGKitInputRouterComponent::ReconcileMappingContexts(
+	const EGKitApplicationPhase Phase,
+	const FGKitUIFlowPolicy& Policy,
+	const bool bHasActiveFlowEntry)
+{
+	UEnhancedInputLocalPlayerSubsystem* InputSubsystem = CachedInputSubsystem.Get();
+	if (!InputSubsystem)
+	{
+		RemoveManagedMappingContexts();
+		SetAvailability(false, false);
+		return;
+	}
+
+	const bool bInspectActive = bInspectInputEnabled && Phase == EGKitApplicationPhase::Gameplay;
+	const bool bCinematicBlocksGameplay = bCinematicInputEnabled && bCinematicBlocksGameplayInput;
+	const bool bGameplayAvailable = Phase == EGKitApplicationPhase::Gameplay
+		&& Policy.InputMode != EGKitUIFlowInputMode::UIOnly
+		&& !bInspectActive
+		&& !bCinematicBlocksGameplay;
+	const bool bInteractionAvailable = Phase == EGKitApplicationPhase::Gameplay
+		&& !Policy.bBlocksWorldInteraction
+		&& Policy.InputMode != EGKitUIFlowInputMode::UIOnly
+		&& !bInspectActive
+		&& !bCinematicBlocksGameplay;
+
+	TMap<UInputMappingContext*, int32> DesiredContexts;
+	const auto AddDesiredContext = [&DesiredContexts](UInputMappingContext* Context, const int32 Priority, const TCHAR* ContextLabel)
+	{
+		if (!Context)
+		{
+			return;
+		}
+
+		if (int32* ExistingPriority = DesiredContexts.Find(Context))
+		{
+			if (*ExistingPriority != Priority)
+			{
+				UE_LOG(LogGKitInputRouter, Error,
+					TEXT("Input Profile assigns Mapping Context '%s' to role '%s' with conflicting priorities; the higher priority is used."),
+					*GetNameSafe(Context), ContextLabel);
+				*ExistingPriority = FMath::Max(*ExistingPriority, Priority);
+			}
+			return;
+		}
+		DesiredContexts.Add(Context, Priority);
+	};
+
+	if (UGKitInputProfile* Profile = ActiveInputProfile)
+	{
+		const bool bNeedsUIContext = Phase == EGKitApplicationPhase::Frontend
+			|| Phase == EGKitApplicationPhase::Loading
+			|| Phase == EGKitApplicationPhase::Paused
+			|| bHasActiveFlowEntry
+			|| Policy.InputMode == EGKitUIFlowInputMode::UIOnly
+			|| bInspectActive;
+
+		if (bNeedsUIContext)
+		{
+			AddDesiredContext(Profile->UIMappingContext.LoadSynchronous(), Profile->UIMappingPriority, TEXT("UI"));
+		}
+		if (Phase == EGKitApplicationPhase::Gameplay && bGameplayAvailable)
+		{
+			AddDesiredContext(Profile->GameplayMappingContext.LoadSynchronous(), Profile->GameplayMappingPriority, TEXT("Gameplay"));
+		}
+		if (Phase == EGKitApplicationPhase::Loading)
+		{
+			AddDesiredContext(Profile->LoadingMappingContext.LoadSynchronous(), Profile->LoadingMappingPriority, TEXT("Loading"));
+		}
+		if (bInspectActive)
+		{
+			AddDesiredContext(Profile->InspectMappingContext.LoadSynchronous(), Profile->InspectMappingPriority, TEXT("Inspect"));
+		}
+		if (bCinematicInputEnabled)
+		{
+			AddDesiredContext(Profile->CinematicMappingContext.LoadSynchronous(), Profile->CinematicMappingPriority, TEXT("Cinematic"));
+		}
+	}
+
+	for (int32 Index = ManagedMappingContexts.Num() - 1; Index >= 0; --Index)
+	{
+		UInputMappingContext* ManagedContext = ManagedMappingContexts[Index];
+		const int32* DesiredPriority = DesiredContexts.Find(ManagedContext);
+		const int32* CurrentPriority = ManagedContextPriorities.Find(ManagedContext);
+		if (!DesiredPriority || !CurrentPriority || *DesiredPriority != *CurrentPriority)
+		{
+			InputSubsystem->RemoveMappingContext(ManagedContext);
+			ManagedContextPriorities.Remove(ManagedContext);
+			ManagedMappingContexts.RemoveAt(Index);
+		}
+	}
+
+	for (const TPair<UInputMappingContext*, int32>& Desired : DesiredContexts)
+	{
+		if (ManagedContextPriorities.Contains(Desired.Key))
+		{
+			int32 ExistingPriority = INDEX_NONE;
+			const bool bHasExistingContext = InputSubsystem->HasMappingContext(Desired.Key, ExistingPriority);
+			if (bHasExistingContext && ExistingPriority == Desired.Value)
+			{
+				continue;
+			}
+
+			// The LocalPlayer may have lost or changed a context since our last sync. Reconcile only the context we own.
+			if (bHasExistingContext)
+			{
+				InputSubsystem->RemoveMappingContext(Desired.Key);
+			}
+			ManagedContextPriorities.Remove(Desired.Key);
+			ManagedMappingContexts.RemoveSingle(Desired.Key);
+		}
+
+		int32 ExistingPriority = INDEX_NONE;
+		if (InputSubsystem->HasMappingContext(Desired.Key, ExistingPriority))
+		{
+			UE_LOG(LogGKitInputRouter, Warning,
+				TEXT("Mapping Context '%s' is already active outside GKit at priority %d; Input Router leaves it untouched (requested priority %d)."),
+				*GetNameSafe(Desired.Key), ExistingPriority, Desired.Value);
+			continue;
+		}
+
+		InputSubsystem->AddMappingContext(Desired.Key, Desired.Value);
+		ManagedMappingContexts.Add(Desired.Key);
+		ManagedContextPriorities.Add(Desired.Key, Desired.Value);
+	}
+
+	SetAvailability(bGameplayAvailable, bInteractionAvailable);
+}
+
+void UGKitInputRouterComponent::RemoveManagedMappingContexts()
+{
+	if (UEnhancedInputLocalPlayerSubsystem* InputSubsystem = CachedInputSubsystem.Get())
+	{
+		for (UInputMappingContext* Context : ManagedMappingContexts)
+		{
+			if (Context)
+			{
+				InputSubsystem->RemoveMappingContext(Context);
+			}
+		}
+	}
+	ManagedMappingContexts.Reset();
+	ManagedContextPriorities.Reset();
+}
+
+void UGKitInputRouterComponent::SetAvailability(const bool bGameplayAvailable, const bool bInteractionAvailable)
+{
+	if (!bHasPublishedAvailability || bGameplayInputAvailable != bGameplayAvailable)
+	{
+		bGameplayInputAvailable = bGameplayAvailable;
+		OnGameplayInputAvailabilityChanged.Broadcast(bGameplayInputAvailable);
+	}
+	if (!bHasPublishedAvailability || bWorldInteractionAvailable != bInteractionAvailable)
+	{
+		bWorldInteractionAvailable = bInteractionAvailable;
+		OnWorldInteractionAvailabilityChanged.Broadcast(bWorldInteractionAvailable);
+	}
+	bHasPublishedAvailability = true;
+}
+
+void UGKitInputRouterComponent::ApplyCursorVisibility(
+	const EGKitApplicationPhase Phase,
+	const FGKitUIFlowPolicy& Policy,
+	const bool bHasActiveFlowEntry)
+{
+	APlayerController* PlayerController = GetLocalPlayerController();
+	if (!PlayerController)
+	{
+		return;
+	}
+
+	const bool bShowCursor = Phase == EGKitApplicationPhase::Frontend
+		|| Phase == EGKitApplicationPhase::Loading
+		|| Phase == EGKitApplicationPhase::Paused
+		|| bHasActiveFlowEntry
+		|| Policy.InputMode == EGKitUIFlowInputMode::UIOnly
+		|| bInspectInputEnabled;
+
+	PlayerController->bShowMouseCursor = bShowCursor;
+	PlayerController->bEnableClickEvents = bShowCursor;
+	PlayerController->bEnableMouseOverEvents = bShowCursor;
+	// CommonUI's Action Router remains the sole owner of FInputModeGameAndUI and mouse capture policy.
+}
+
+void UGKitInputRouterComponent::RestoreControllerInputState()
+{
+	if (!bCapturedControllerInputState)
+	{
+		return;
+	}
+	if (APlayerController* PlayerController = GetLocalPlayerController())
+	{
+		PlayerController->bShowMouseCursor = bPreviousShowMouseCursor;
+		PlayerController->bEnableClickEvents = bPreviousEnableClickEvents;
+		PlayerController->bEnableMouseOverEvents = bPreviousEnableMouseOverEvents;
+	}
+	bCapturedControllerInputState = false;
+}
+
+void UGKitInputRouterComponent::HandleApplicationPhaseChanged(EGKitApplicationPhase)
+{
+	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::HandleEffectivePolicyChanged(FGKitUIFlowPolicy, bool)
+{
+	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::HandlePossessedPawnChanged(APawn*, APawn*)
+{
+	// Context ownership is LocalPlayer-scoped; refreshing after possession keeps the new Pawn in sync without re-adding duplicates.
+	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::SetInspectInputEnabled(const bool bEnabled)
+{
+	if (bInspectInputEnabled == bEnabled)
+	{
+		return;
+	}
+	bInspectInputEnabled = bEnabled;
+	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::SetCinematicInputEnabled(const bool bEnabled, const bool bBlockGameplayInput)
+{
+	if (bCinematicInputEnabled == bEnabled && (!bEnabled || bCinematicBlocksGameplayInput == bBlockGameplayInput))
+	{
+		return;
+	}
+	bCinematicInputEnabled = bEnabled;
+	bCinematicBlocksGameplayInput = bEnabled && bBlockGameplayInput;
+	RefreshInputRouting();
+}

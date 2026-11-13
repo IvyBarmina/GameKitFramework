@@ -38,6 +38,7 @@ private:
 	bool OpenAsset(UObject* Asset, const FText& Description);
 	bool OpenSoftAsset(const FSoftObjectPath& AssetPath, const FText& Description);
 	bool OpenBlueprintClass(const FSoftObjectPath& ClassPath, const FText& Description);
+	bool OpenPluginBlueprint(const FString& RelativeObjectPath, const FText& Description);
 	void ReportAction(const FText& Message, bool bSuccess);
 
 	FReply OnOpenApplicationConfigClicked();
@@ -52,6 +53,9 @@ private:
 	FReply OnOpenRouteClicked(FString RouteTag);
 	FReply OnOpenProjectSettingsClicked();
 	FReply OnOpenInputProfileClicked();
+	FReply OnOpenPlayerControllerBlueprintClicked();
+	FReply OnOpenCharacterBlueprintClicked();
+	FReply OnOpenGameModeBlueprintClicked();
 	FReply OnOpenGameplayMappingContextClicked();
 	FReply OnOpenUIMappingContextClicked();
 	FReply OnOpenLoadingMappingContextClicked();

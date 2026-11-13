@@ -559,7 +559,8 @@ void UGKitUIFlowSubsystem::RefreshEffectivePolicy()
 {
 	CleanupInvalidPolicies();
 	CleanupInvalidRoutes();
-	const bool bHasActiveEntry = HasActiveFlowEntry() || !bGameplayInputAvailable;
+	const bool bFlowEntryActive = HasActiveFlowEntry();
+	const bool bHasActiveEntry = bFlowEntryActive || !bGameplayInputAvailable;
 	FGKitUIFlowPolicy NewPolicy = ResolveEffectivePolicy();
 	if (!bGameplayInputAvailable)
 	{
@@ -570,12 +571,22 @@ void UGKitUIFlowSubsystem::RefreshEffectivePolicy()
 	}
 
 	const bool bBlockingChanged = !bHasAppliedPolicy || bWorldInteractionBlocked != NewPolicy.bBlocksWorldInteraction;
+	const bool bEffectivePolicyChanged = !bHasAppliedPolicy
+		|| EffectivePolicy.InputMode != NewPolicy.InputMode
+		|| EffectivePolicy.bBlocksWorldInteraction != NewPolicy.bBlocksWorldInteraction;
+	const bool bFlowEntryStateChanged = !bHasAppliedFlowEntryState || bLastFlowEntryActive != bFlowEntryActive;
 
 	EffectivePolicy = NewPolicy;
 	bWorldInteractionBlocked = NewPolicy.bBlocksWorldInteraction;
 	bHasAppliedPolicy = true;
+	bLastFlowEntryActive = bFlowEntryActive;
+	bHasAppliedFlowEntryState = true;
 
 	ApplyInputPolicy(EffectivePolicy, bHasActiveEntry);
+	if (bEffectivePolicyChanged || bFlowEntryStateChanged)
+	{
+		OnEffectivePolicyChanged.Broadcast(EffectivePolicy, bFlowEntryActive);
+	}
 
 	if (bBlockingChanged)
 	{

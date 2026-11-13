@@ -224,6 +224,34 @@ TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
 					,
 					true)
 			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(2)
+			[
+				MakeExpandableSection(
+					FText::FromString(TEXT("Blueprint Composition")),
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Open PlayerController Blueprint")),
+							FText::FromString(TEXT("Open the GKit PlayerController template containing Input Router and UI Root Host components.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenPlayerControllerBlueprintClicked))
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Open Character Blueprint")),
+							FText::FromString(TEXT("Open the GKit Character template with a camera and Move/Look Enhanced Input bindings.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenCharacterBlueprintClicked))
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Open GameMode Blueprint")),
+							FText::FromString(TEXT("Open the GKit GameMode template that selects the GKit Pawn and PlayerController and registers the Gameplay world role.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenGameModeBlueprintClicked))
+					],
+					true)
+			]
 		];
 }
 
@@ -412,8 +440,17 @@ UGKitApplicationConfig* SGKitDevPanel::ResolveApplicationConfig() const
 UGKitInputProfile* SGKitDevPanel::ResolveInputProfile() const
 {
 	UGKitApplicationConfig* Config = ResolveApplicationConfig();
-	return IsValid(Config) && !Config->DefaultInputProfile.IsNull()
-		? Config->DefaultInputProfile.LoadSynchronous()
+	if (IsValid(Config) && !Config->DefaultInputProfile.IsNull())
+	{
+		if (UGKitInputProfile* ConfigProfile = Config->DefaultInputProfile.LoadSynchronous())
+		{
+			return ConfigProfile;
+		}
+	}
+
+	const UGKitProjectSettings* Settings = GetDefault<UGKitProjectSettings>();
+	return Settings && !Settings->DefaultInputProfile.IsNull()
+		? Settings->DefaultInputProfile.LoadSynchronous()
 		: nullptr;
 }
 
@@ -510,6 +547,20 @@ bool SGKitDevPanel::OpenBlueprintClass(const FSoftObjectPath& ClassPath, const F
 		return false;
 	}
 	return OpenAsset(Blueprint, Description);
+}
+
+bool SGKitDevPanel::OpenPluginBlueprint(const FString& RelativeObjectPath, const FText& Description)
+{
+	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("GameKitFramework"));
+	if (!Plugin.IsValid())
+	{
+		ReportAction(FText::FromString(TEXT("GameKitFramework plugin is unavailable.")), false);
+		return false;
+	}
+
+	FString MountedPath = Plugin->GetMountedAssetPath();
+	MountedPath.RemoveFromEnd(TEXT("/"));
+	return OpenSoftAsset(FSoftObjectPath(MountedPath / RelativeObjectPath), Description);
 }
 
 void SGKitDevPanel::ReportAction(const FText& Message, const bool bSuccess)
@@ -622,8 +673,31 @@ FReply SGKitDevPanel::OnOpenProjectSettingsClicked()
 
 FReply SGKitDevPanel::OnOpenInputProfileClicked()
 {
-	UGKitApplicationConfig* Config = ResolveApplicationConfig();
-	OpenSoftAsset(Config ? Config->DefaultInputProfile.ToSoftObjectPath() : FSoftObjectPath(), FText::FromString(TEXT("Default Input Profile")));
+	OpenAsset(ResolveInputProfile(), FText::FromString(TEXT("Default Input Profile")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenPlayerControllerBlueprintClicked()
+{
+	OpenPluginBlueprint(
+		TEXT("Blueprints/Player/BP_GKitPlayerController.BP_GKitPlayerController"),
+		FText::FromString(TEXT("GKit PlayerController Blueprint")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenCharacterBlueprintClicked()
+{
+	OpenPluginBlueprint(
+		TEXT("Blueprints/Player/BP_GKitCharacter.BP_GKitCharacter"),
+		FText::FromString(TEXT("GKit Character Blueprint")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenGameModeBlueprintClicked()
+{
+	OpenPluginBlueprint(
+		TEXT("Blueprints/GameMode/BP_GKitGameMode.BP_GKitGameMode"),
+		FText::FromString(TEXT("GKit GameMode Blueprint")));
 	return FReply::Handled();
 }
 

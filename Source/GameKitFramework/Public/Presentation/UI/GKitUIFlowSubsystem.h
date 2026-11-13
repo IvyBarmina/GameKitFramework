@@ -11,6 +11,7 @@ class UCommonActivatableWidget;
 class UCommonActivatableWidgetStack;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitWorldInteractionBlockingChangedSignature, bool, bBlocked);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FGKitEffectiveUIFlowPolicyChangedSignature, FGKitUIFlowPolicy, Policy, bool, bHasActiveFlowEntry);
 
 /** Local-player CommonUI routing, navigation, active-window tracking, and effective input policy. */
 UCLASS(BlueprintType)
@@ -31,6 +32,10 @@ public:
 
 	UFUNCTION(BlueprintPure, Category="GKit|UI|Flow|Stacks")
 	bool HasRegisteredStacks() const { return WindowStack.IsValid() && ModalStack.IsValid(); }
+
+	/** True only for an active routed Window/Modal entry, excluding permanent Stack root content. */
+	UFUNCTION(BlueprintPure, Category="GKit|UI|Flow|Windows")
+	bool HasActiveFlowEntry() const;
 
 	/** True only when both registered stacks have no entries, including entries transitioning out. */
 	bool HasNoActiveEntries() const;
@@ -85,6 +90,10 @@ public:
 	UPROPERTY(BlueprintAssignable, Category="GKit|UI|Flow|Policy")
 	FGKitWorldInteractionBlockingChangedSignature OnWorldInteractionBlockingChanged;
 
+	/** Notifies the local Input Router when the authored effective policy or active-flow state changes. */
+	UPROPERTY(BlueprintAssignable, Category="GKit|UI|Flow|Policy")
+	FGKitEffectiveUIFlowPolicyChangedSignature OnEffectivePolicyChanged;
+
 private:
 	TWeakObjectPtr<UCommonActivatableWidgetStack> WindowStack;
 	TWeakObjectPtr<UCommonActivatableWidgetStack> ModalStack;
@@ -97,6 +106,8 @@ private:
 	FGKitUIFlowPolicy EffectivePolicy;
 	bool bWorldInteractionBlocked = false;
 	bool bHasAppliedPolicy = false;
+	bool bLastFlowEntryActive = false;
+	bool bHasAppliedFlowEntryState = false;
 	bool bGameplayInputAvailable = true;
 	bool bApplicationInputAvailable = false;
 	bool bPresentationInputSuppressed = false;
@@ -117,7 +128,6 @@ private:
 	bool RequestBackFromTop(UCommonActivatableWidgetStack* Stack);
 	FGKitUIFlowPolicy ResolveEffectivePolicy() const;
 	static FGKitUIFlowPolicy GameplayBaselinePolicy();
-	bool HasActiveFlowEntry() const;
 	void RefreshEffectivePolicy();
 	void ApplyInputPolicy(const FGKitUIFlowPolicy& Policy, bool bHasActiveFlowEntry);
 	void HandleDisplayedWidgetChanged(UCommonActivatableWidget* DisplayedWidget);

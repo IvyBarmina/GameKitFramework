@@ -5,6 +5,7 @@
 #include "GKitProjectSettings.generated.h"
 
 class UGKitApplicationConfig;
+class UGKitInputProfile;
 
 UCLASS(Config=Game, DefaultConfig, meta=(DisplayName="GameKit Framework"))
 class GAMEKITFRAMEWORK_API UGKitProjectSettings : public UDeveloperSettings
@@ -19,6 +20,9 @@ public:
 
 	UPROPERTY(Config, EditAnywhere, Category="Global", meta=(DisplayName="Default Application Config", AllowedClasses="/Script/GameKitFramework.GKitApplicationConfig"))
 	TSoftObjectPtr<UGKitApplicationConfig> DefaultApplicationConfig;
+
+	UPROPERTY(Config, EditAnywhere, Category="Input", meta=(DisplayName="GKit Default Input Profile", AllowedClasses="/Script/GameKitFramework.GKitInputProfile", ToolTip="Fallback input profile used when the active Application Config does not assign one."))
+	TSoftObjectPtr<UGKitInputProfile> DefaultInputProfile;
 
 	FString GetProjectContentRoot() const;
 

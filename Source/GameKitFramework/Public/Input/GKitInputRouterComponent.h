@@ -1,0 +1,105 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Application/Composition/GKitApplicationSubsystem.h"
+#include "Components/ActorComponent.h"
+#include "Presentation/UI/GKitWindowWidget.h"
+#include "GKitInputRouterComponent.generated.h"
+
+class UEnhancedInputLocalPlayerSubsystem;
+class UGKitInputProfile;
+class UGKitUIFlowSubsystem;
+class UInputMappingContext;
+class ULocalPlayer;
+class APlayerController;
+class APawn;
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitInputAvailabilityChangedSignature, bool, bAvailable);
+
+/** Applies the active GKit profile and the existing Application/UIFlow policies to one local player. */
+UCLASS(BlueprintType, ClassGroup=(GKit), meta=(BlueprintSpawnableComponent))
+class GAMEKITFRAMEWORK_API UGKitInputRouterComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:
+	UGKitInputRouterComponent();
+
+	/** Re-evaluates Application Phase, UI Flow policy, profile and explicitly requested input modes. */
+	UFUNCTION(BlueprintCallable, Category="GKit|Input")
+	void RefreshInputRouting();
+
+	/** Enables the profile's Inspect context and suppresses Gameplay context while Inspect is active. */
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Modes")
+	void SetInspectInputEnabled(bool bEnabled);
+
+	/** Adds the optional Cinematic context. Gameplay mappings are blocked by default while it is active. */
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Modes")
+	void SetCinematicInputEnabled(bool bEnabled, bool bBlockGameplayInput = true);
+
+	UFUNCTION(BlueprintPure, Category="GKit|Input")
+	bool IsGameplayInputAvailable() const { return bGameplayInputAvailable; }
+
+	/** False asks gameplay interaction components to cancel and release active Press/Hold actions. */
+	UFUNCTION(BlueprintPure, Category="GKit|Input")
+	bool IsWorldInteractionAvailable() const { return bWorldInteractionAvailable; }
+
+	UFUNCTION(BlueprintPure, Category="GKit|Input")
+	UGKitInputProfile* GetActiveInputProfile() const { return ActiveInputProfile; }
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Input")
+	FGKitInputAvailabilityChangedSignature OnGameplayInputAvailabilityChanged;
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Input")
+	FGKitInputAvailabilityChangedSignature OnWorldInteractionAvailabilityChanged;
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
+private:
+	UPROPERTY(Transient)
+	TObjectPtr<UGKitInputProfile> ActiveInputProfile = nullptr;
+
+	/** Strong references keep only the contexts applied by this component alive until they are removed. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UInputMappingContext>> ManagedMappingContexts;
+
+	TMap<UInputMappingContext*, int32> ManagedContextPriorities;
+	FSoftObjectPath ResolvedProfilePath;
+	TWeakObjectPtr<ULocalPlayer> CachedLocalPlayer;
+	TWeakObjectPtr<UEnhancedInputLocalPlayerSubsystem> CachedInputSubsystem;
+	TWeakObjectPtr<UGKitApplicationSubsystem> ApplicationSubsystem;
+	TWeakObjectPtr<UGKitUIFlowSubsystem> UIFlowSubsystem;
+
+	bool bInspectInputEnabled = false;
+	bool bCinematicInputEnabled = false;
+	bool bCinematicBlocksGameplayInput = true;
+	bool bGameplayInputAvailable = false;
+	bool bWorldInteractionAvailable = false;
+	bool bHasPublishedAvailability = false;
+	bool bCapturedControllerInputState = false;
+	bool bPreviousShowMouseCursor = false;
+	bool bPreviousEnableClickEvents = false;
+	bool bPreviousEnableMouseOverEvents = false;
+
+	APlayerController* GetLocalPlayerController() const;
+	void BindApplicationSubsystem();
+	void BindLocalPlayerSubsystems();
+	UGKitInputProfile* ResolveInputProfile();
+	void ReconcileMappingContexts(EGKitApplicationPhase Phase, const FGKitUIFlowPolicy& Policy, bool bHasActiveFlowEntry);
+	void RemoveManagedMappingContexts();
+	void SetAvailability(bool bGameplayAvailable, bool bInteractionAvailable);
+	void ApplyCursorVisibility(EGKitApplicationPhase Phase, const FGKitUIFlowPolicy& Policy, bool bHasActiveFlowEntry);
+	void RestoreControllerInputState();
+
+	UFUNCTION()
+	void HandleApplicationPhaseChanged(EGKitApplicationPhase Phase);
+
+	UFUNCTION()
+	void HandleEffectivePolicyChanged(FGKitUIFlowPolicy Policy, bool bHasActiveFlowEntry);
+
+	UFUNCTION()
+	void HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn);
+};
