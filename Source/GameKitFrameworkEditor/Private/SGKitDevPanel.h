@@ -52,6 +52,8 @@ private:
 	FReply OnOpenLoadingPresentationClicked();
 	FReply OnOpenRouteClicked(FString RouteTag);
 	FReply OnOpenProjectSettingsClicked();
+	FReply OnOpenProjectRenderingSettingsClicked();
+	FReply OnApplyRenderingBaselineClicked();
 	FReply OnOpenInputProfileClicked();
 	FReply OnOpenPlayerControllerBlueprintClicked();
 	FReply OnOpenCharacterBlueprintClicked();

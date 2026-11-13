@@ -14,6 +14,7 @@
 #include "ISettingsModule.h"
 #include "Modules/ModuleManager.h"
 #include "Presentation/UI/GKitScreenRegistry.h"
+#include "Rendering/GKitRenderingBaseline.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Styling/AppStyle.h"
 #include "Widgets/Input/SButton.h"
@@ -222,6 +223,27 @@ TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
 							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenCommonInputDataClicked))
 					]
 					,
+					true)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(2)
+			[
+				MakeExpandableSection(
+					FText::FromString(TEXT("Rendering Configuration")),
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Open Project Rendering Settings")),
+							FText::FromString(TEXT("Open Unreal Project Settings for Engine Rendering.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenProjectRenderingSettingsClicked))
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Apply Rendering Baseline")),
+							FText::FromString(TEXT("Explicitly update the profile-owned Project Rendering keys in DefaultEngine.ini and scalability groups in DefaultScalability.ini. Restart the editor and allow shader permutations to recompile after changes.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnApplyRenderingBaselineClicked))
+					],
 					true)
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(2)
@@ -668,6 +690,27 @@ FReply SGKitDevPanel::OnOpenProjectSettingsClicked()
 	const UGKitProjectSettings* ProjectSettings = GetDefault<UGKitProjectSettings>();
 	Settings->ShowViewer(TEXT("Project"), ProjectSettings->GetCategoryName(), ProjectSettings->GetSectionName());
 	ReportAction(FText::FromString(TEXT("Opened GameKit Framework Project Settings.")), true);
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenProjectRenderingSettingsClicked()
+{
+	ISettingsModule* Settings = FModuleManager::LoadModulePtr<ISettingsModule>(TEXT("Settings"));
+	if (!Settings)
+	{
+		ReportAction(FText::FromString(TEXT("Project Settings module is unavailable.")), false);
+		return FReply::Handled();
+	}
+
+	Settings->ShowViewer(TEXT("Project"), TEXT("Engine"), TEXT("Rendering"));
+	ReportAction(FText::FromString(TEXT("Opened Project Settings -> Engine -> Rendering.")), true);
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnApplyRenderingBaselineClicked()
+{
+	const FGKitRenderingBaselineResult Result = FGKitRenderingBaseline::Apply();
+	ReportAction(FText::FromString(Result.Message), Result.bSucceeded);
 	return FReply::Handled();
 }
 
