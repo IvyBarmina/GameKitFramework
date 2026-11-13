@@ -10,8 +10,10 @@
 #include "Engine/World.h"
 #include "Editor.h"
 #include "Editor/EditorEngine.h"
+#include "Engine/Selection.h"
 #include "Interfaces/IPluginManager.h"
 #include "ISettingsModule.h"
+#include "Lighting/GKitLightingEditorTools.h"
 #include "Modules/ModuleManager.h"
 #include "Presentation/UI/GKitScreenRegistry.h"
 #include "Rendering/GKitRenderingBaseline.h"
@@ -77,6 +79,8 @@ namespace
 
 void SGKitDevPanel::Construct(const FArguments& InArgs)
 {
+	LastLightingResultMessage = FText::FromString(TEXT("No lighting check or setup has been run."));
+	EditorSelectionChangedHandle = USelection::SelectionChangedEvent.AddSP(this, &SGKitDevPanel::OnEditorSelectionChanged);
 	ChildSlot
 	[
 		SNew(SVerticalBox)
@@ -108,6 +112,14 @@ void SGKitDevPanel::Construct(const FArguments& InArgs)
 		]
 	];
 	TabSwitcher->SetActiveWidgetIndex(static_cast<int32>(ActiveTab));
+}
+
+SGKitDevPanel::~SGKitDevPanel()
+{
+	if (EditorSelectionChangedHandle.IsValid())
+	{
+		USelection::SelectionChangedEvent.Remove(EditorSelectionChangedHandle);
+	}
 }
 
 TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
@@ -249,6 +261,72 @@ TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
 			+ SVerticalBox::Slot().AutoHeight().Padding(2)
 			[
 				MakeExpandableSection(
+					FText::FromString(TEXT("Level Lighting")),
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Open Default Lighting Preset")),
+							FText::FromString(TEXT("Open the GKit default level-lighting Data Asset for editing.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenDefaultLightingPresetClicked))
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						SNew(STextBlock)
+						.Text(this, &SGKitDevPanel::GetLightingSelectionStatusText)
+						.AutoWrapText(true)
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						SNew(STextBlock)
+						.Text(this, &SGKitDevPanel::GetLastLightingResultText)
+						.AutoWrapText(true)
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						BuildLightingTypeSection(
+							FText::FromString(TEXT("Directional Light")),
+							FText::FromString(TEXT("Check Directional Light")),
+							FText::FromString(TEXT("Setup Directional Light")),
+							EGKitLightingType::DirectionalLight)
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						BuildLightingTypeSection(
+							FText::FromString(TEXT("SkyLight")),
+							FText::FromString(TEXT("Check SkyLight")),
+							FText::FromString(TEXT("Setup SkyLight")),
+							EGKitLightingType::SkyLight)
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						BuildLightingTypeSection(
+							FText::FromString(TEXT("Sky Atmosphere")),
+							FText::FromString(TEXT("Check Sky Atmosphere")),
+							FText::FromString(TEXT("Setup Sky Atmosphere")),
+							EGKitLightingType::SkyAtmosphere)
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						BuildLightingTypeSection(
+							FText::FromString(TEXT("Exponential Height Fog")),
+							FText::FromString(TEXT("Check Height Fog")),
+							FText::FromString(TEXT("Setup Height Fog")),
+							EGKitLightingType::HeightFog)
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						BuildLightingTypeSection(
+							FText::FromString(TEXT("Post Process")),
+							FText::FromString(TEXT("Check Post Process")),
+							FText::FromString(TEXT("Setup Post Process")),
+							EGKitLightingType::PostProcess)
+					],
+					true)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(2)
+			[
+				MakeExpandableSection(
 					FText::FromString(TEXT("Blueprint Composition")),
 					SNew(SVerticalBox)
 					+ SVerticalBox::Slot().AutoHeight().Padding(2)
@@ -274,6 +352,41 @@ TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
 					],
 					true)
 			]
+		];
+}
+
+TSharedRef<SWidget> SGKitDevPanel::BuildLightingTypeSection(const FText& Title, const FText& CheckLabel, const FText& SetupLabel, const EGKitLightingType Type)
+{
+	const FText CheckToolTip = FText::Format(
+		FText::FromString(TEXT("Compare the selected Actor's {0} settings with DA_GKitLighting_Default and show each difference. This action does not change the Actor or level.")),
+		Title);
+	const FText SetupToolTip = FText::Format(
+		FText::FromString(TEXT("Apply only the {0} settings from DA_GKitLighting_Default to the selected Actor/component. Supports Undo and leaves other lighting Actors untouched.")),
+		Title);
+	return MakeExpandableSection(
+		Title,
+		SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+		[
+			MakeLightingActionButton(CheckLabel, CheckToolTip, FOnClicked::CreateSP(this, &SGKitDevPanel::OnCheckLightingSettingsClicked, Type), Type)
+		]
+		+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+		[
+			MakeLightingActionButton(SetupLabel, SetupToolTip, FOnClicked::CreateSP(this, &SGKitDevPanel::OnSetupLightingSettingsClicked, Type), Type)
+		],
+		true);
+}
+
+TSharedRef<SWidget> SGKitDevPanel::MakeLightingActionButton(const FText& Label, const FText& ToolTip, FOnClicked OnClicked, const EGKitLightingType Type) const
+{
+	return SNew(SButton)
+		.IsEnabled_Lambda([this, Type]() { return CanRunLightingOperation(Type); })
+		.OnClicked(OnClicked)
+		.HAlign(HAlign_Fill)
+		.ContentPadding(FMargin(8, 5))
+		.ToolTipText(ToolTip)
+		[
+			SNew(STextBlock).Text(Label).Justification(ETextJustify::Center).AutoWrapText(true)
 		];
 }
 
@@ -571,7 +684,7 @@ bool SGKitDevPanel::OpenBlueprintClass(const FSoftObjectPath& ClassPath, const F
 	return OpenAsset(Blueprint, Description);
 }
 
-bool SGKitDevPanel::OpenPluginBlueprint(const FString& RelativeObjectPath, const FText& Description)
+bool SGKitDevPanel::OpenPluginAsset(const FString& RelativeObjectPath, const FText& Description)
 {
 	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("GameKitFramework"));
 	if (!Plugin.IsValid())
@@ -583,6 +696,11 @@ bool SGKitDevPanel::OpenPluginBlueprint(const FString& RelativeObjectPath, const
 	FString MountedPath = Plugin->GetMountedAssetPath();
 	MountedPath.RemoveFromEnd(TEXT("/"));
 	return OpenSoftAsset(FSoftObjectPath(MountedPath / RelativeObjectPath), Description);
+}
+
+bool SGKitDevPanel::OpenPluginBlueprint(const FString& RelativeObjectPath, const FText& Description)
+{
+	return OpenPluginAsset(RelativeObjectPath, Description);
 }
 
 void SGKitDevPanel::ReportAction(const FText& Message, const bool bSuccess)
@@ -712,6 +830,50 @@ FReply SGKitDevPanel::OnApplyRenderingBaselineClicked()
 	const FGKitRenderingBaselineResult Result = FGKitRenderingBaseline::Apply();
 	ReportAction(FText::FromString(Result.Message), Result.bSucceeded);
 	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnOpenDefaultLightingPresetClicked()
+{
+	OpenPluginAsset(
+		TEXT("Environment/Lighting/DA_GKitLighting_Default.DA_GKitLighting_Default"),
+		FText::FromString(TEXT("GKit Default Lighting Preset")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnCheckLightingSettingsClicked(const EGKitLightingType Type)
+{
+	const FGKitLightingOperationResult Result = FGKitLightingEditorTools::CheckSelected(Type);
+	LastLightingResultMessage = Result.Message;
+	ReportAction(Result.Message, Result.bSucceeded);
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnSetupLightingSettingsClicked(const EGKitLightingType Type)
+{
+	const FGKitLightingOperationResult Result = FGKitLightingEditorTools::SetupSelected(Type);
+	LastLightingResultMessage = Result.Message;
+	ReportAction(Result.Message, Result.bSucceeded);
+	return FReply::Handled();
+}
+
+FText SGKitDevPanel::GetLightingSelectionStatusText() const
+{
+	return FGKitLightingEditorTools::GetSelectionStatus();
+}
+
+FText SGKitDevPanel::GetLastLightingResultText() const
+{
+	return FText::Format(FText::FromString(TEXT("Last lighting operation: {0}")), LastLightingResultMessage);
+}
+
+bool SGKitDevPanel::CanRunLightingOperation(const EGKitLightingType Type) const
+{
+	return FGKitLightingEditorTools::CanOperateOnSelection(Type);
+}
+
+void SGKitDevPanel::OnEditorSelectionChanged(UObject* /*NewSelection*/)
+{
+	Invalidate(EInvalidateWidgetReason::Layout | EInvalidateWidgetReason::Paint);
 }
 
 FReply SGKitDevPanel::OnOpenInputProfileClicked()
