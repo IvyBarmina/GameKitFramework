@@ -6,12 +6,17 @@
 #include "Components/SkyAtmosphereComponent.h"
 #include "Components/SkyLightComponent.h"
 #include "Editor.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/ExponentialHeightFog.h"
 #include "Engine/PostProcessVolume.h"
+#include "Engine/SkyLight.h"
 #include "Engine/Selection.h"
 #include "Engine/TextureCube.h"
+#include "EngineUtils.h"
+#include "Engine/World.h"
+#include "Editor/EditorEngine.h"
 #include "Environment/Lighting/GKitLightingPreset.h"
 #include "ScopedTransaction.h"
-#include "Subsystems/EditorActorSubsystem.h"
 
 namespace
 {
@@ -21,10 +26,7 @@ namespace
 
 	struct FLightingSetting
 	{
-		FString Name;
-		FString Current;
-		FString Expected;
-		bool bMatches = true;
+		FGKitLightingPropertyValue Value;
 		TFunction<void()> Apply;
 	};
 
@@ -72,6 +74,10 @@ namespace
 	{
 		if constexpr (std::is_enum_v<T>)
 		{
+			if (const UEnum* Enum = StaticEnum<T>())
+			{
+				return Enum->GetDisplayNameTextByValue(static_cast<int64>(Value)).ToString();
+			}
 			return FString::FromInt(static_cast<int32>(Value));
 		}
 		else
@@ -83,42 +89,60 @@ namespace
 	template<typename TEnum>
 	FString FormatValue(const TEnumAsByte<TEnum>& Value)
 	{
+		if (const UEnum* Enum = StaticEnum<TEnum>())
+		{
+			return Enum->GetDisplayNameTextByValue(static_cast<int64>(Value.GetValue())).ToString();
+		}
 		return FString::FromInt(static_cast<int32>(Value.GetValue()));
 	}
 
 	FString FormatValue(const bool Value)
 	{
-		return Value ? TEXT("true") : TEXT("false");
+		return Value ? TEXT("True") : TEXT("False");
+	}
+
+	FString FormatNumber(const double Value)
+	{
+		FString Formatted = FString::Printf(TEXT("%.3f"), Value);
+		while (Formatted.Contains(TEXT(".")) && Formatted.EndsWith(TEXT("0")))
+		{
+			Formatted.LeftChopInline(1, EAllowShrinking::No);
+		}
+		if (Formatted.EndsWith(TEXT(".")))
+		{
+			Formatted.LeftChopInline(1, EAllowShrinking::No);
+		}
+		return Formatted;
 	}
 
 	FString FormatValue(const float Value)
 	{
-		return FString::SanitizeFloat(Value);
+		return FormatNumber(Value);
 	}
 
 	FString FormatValue(const double Value)
 	{
-		return FString::SanitizeFloat(Value);
+		return FormatNumber(Value);
 	}
 
 	FString FormatValue(const FVector& Value)
 	{
-		return Value.ToCompactString();
+		return FString::Printf(TEXT("(X=%s, Y=%s, Z=%s)"), *FormatNumber(Value.X), *FormatNumber(Value.Y), *FormatNumber(Value.Z));
 	}
 
 	FString FormatValue(const FRotator& Value)
 	{
-		return Value.ToCompactString();
+		return FString::Printf(TEXT("(Pitch=%s, Yaw=%s, Roll=%s)"), *FormatNumber(Value.Pitch), *FormatNumber(Value.Yaw), *FormatNumber(Value.Roll));
 	}
 
 	FString FormatValue(const FLinearColor& Value)
 	{
-		return Value.ToString();
+		return FString::Printf(TEXT("(R=%s, G=%s, B=%s, A=%s)"), *FormatNumber(Value.R), *FormatNumber(Value.G), *FormatNumber(Value.B), *FormatNumber(Value.A));
 	}
 
 	FString FormatValue(const FVector4& Value)
 	{
-		return FString::Printf(TEXT("(X=%g,Y=%g,Z=%g,W=%g)"), Value.X, Value.Y, Value.Z, Value.W);
+		return FString::Printf(TEXT("(X=%s, Y=%s, Z=%s, W=%s)"), *FormatNumber(Value.X), *FormatNumber(Value.Y), *FormatNumber(Value.Z), *FormatNumber(Value.W));
 	}
 
 	FString FormatValue(const FColor& Value)
@@ -129,17 +153,17 @@ namespace
 	template<typename TObject>
 	FString FormatObject(const TObject* Object)
 	{
-		return Object ? Object->GetPathName() : TEXT("None");
+		return Object ? Object->GetName() : TEXT("None");
 	}
 
 	template<typename TValue, typename TSetter>
 	void AddSetting(TArray<FLightingSetting>& OutSettings, const TCHAR* Name, const TValue& Current, const TValue& Expected, TSetter&& Setter)
 	{
 		FLightingSetting& Setting = OutSettings.AddDefaulted_GetRef();
-		Setting.Name = Name;
-		Setting.Current = FormatValue(Current);
-		Setting.Expected = FormatValue(Expected);
-		Setting.bMatches = ValuesMatch(Current, Expected);
+		Setting.Value.Property = Name;
+		Setting.Value.Current = FormatValue(Current);
+		Setting.Value.Expected = FormatValue(Expected);
+		Setting.Value.bMatches = ValuesMatch(Current, Expected);
 		Setting.Apply = [Expected, Setter = Forward<TSetter>(Setter)]() mutable
 		{
 			Setter(Expected);
@@ -150,10 +174,12 @@ namespace
 	void AddObjectSetting(TArray<FLightingSetting>& OutSettings, const TCHAR* Name, TObject* Current, TObject* Expected, TSetter&& Setter)
 	{
 		FLightingSetting& Setting = OutSettings.AddDefaulted_GetRef();
-		Setting.Name = Name;
-		Setting.Current = FormatObject(Current);
-		Setting.Expected = FormatObject(Expected);
-		Setting.bMatches = Current == Expected;
+		Setting.Value.Property = Name;
+		Setting.Value.Current = FormatObject(Current);
+		Setting.Value.Expected = FormatObject(Expected);
+		Setting.Value.CurrentTooltip = Current ? Current->GetPathName() : TEXT("None");
+		Setting.Value.ExpectedTooltip = Expected ? Expected->GetPathName() : TEXT("None");
+		Setting.Value.bMatches = Current == Expected;
 		Setting.Apply = [Expected, Setter = Forward<TSetter>(Setter)]() mutable
 		{
 			Setter(Expected);
@@ -165,22 +191,9 @@ namespace
 		int32 Count = 0;
 		for (const FLightingSetting& Setting : Settings)
 		{
-			Count += Setting.bMatches ? 0 : 1;
+			Count += Setting.Value.bMatches ? 0 : 1;
 		}
 		return Count;
-	}
-
-	FString FormatDifferences(const TArray<FLightingSetting>& Settings)
-	{
-		TArray<FString> Lines;
-		for (const FLightingSetting& Setting : Settings)
-		{
-			if (!Setting.bMatches)
-			{
-				Lines.Add(FString::Printf(TEXT("%s: Current %s | Expected %s"), *Setting.Name, *Setting.Current, *Setting.Expected));
-			}
-		}
-		return FString::Join(Lines, TEXT("\n"));
 	}
 
 	UGKitLightingPreset* LoadDefaultPreset()
@@ -188,12 +201,33 @@ namespace
 		return LoadObject<UGKitLightingPreset>(nullptr, DefaultPresetPath);
 	}
 
-	AActor* GetSelectedActor(TArray<AActor*>& OutActors)
+	UWorld* GetReadyEditorWorld()
 	{
-		OutActors.Reset();
 		if (!GEditor)
 		{
 			return nullptr;
+		}
+
+		UWorld* EditorWorld = GEditor->GetEditorWorldContext().World();
+		if (!IsValid(EditorWorld)
+			|| EditorWorld->WorldType != EWorldType::Editor
+			|| !EditorWorld->PersistentLevel
+			|| EditorWorld->bIsTearingDown
+			|| EditorWorld->IsBeingCleanedUp()
+			|| EditorWorld->IsCleanedUp())
+		{
+			return nullptr;
+		}
+
+		return EditorWorld;
+	}
+
+	TArray<AActor*> GetSelectedActors()
+	{
+		TArray<AActor*> OutActors;
+		if (!GEditor)
+		{
+			return OutActors;
 		}
 
 		if (USelection* SelectedActors = GEditor->GetSelectedActors())
@@ -206,7 +240,7 @@ namespace
 				}
 			}
 		}
-		return OutActors.Num() == 1 ? OutActors[0] : nullptr;
+		return OutActors;
 	}
 
 	UObject* FindTarget(AActor* Actor, const EGKitLightingType Type)
@@ -250,9 +284,90 @@ namespace
 		}
 	}
 
+	FString GetExpectedActorLabel(const EGKitLightingType Type)
+	{
+		switch (Type)
+		{
+		case EGKitLightingType::DirectionalLight: return TEXT("GKit_DirectionalLight");
+		case EGKitLightingType::SkyLight: return TEXT("GKit_SkyLight");
+		case EGKitLightingType::SkyAtmosphere: return TEXT("GKit_SkyAtmosphere");
+		case EGKitLightingType::HeightFog: return TEXT("GKit_HeightFog");
+		case EGKitLightingType::PostProcess: return TEXT("GKit_PostProcess");
+		default: return TEXT("GKit_Lighting");
+		}
+	}
+
+	FName GetActorTag(const EGKitLightingType Type)
+	{
+		switch (Type)
+		{
+		case EGKitLightingType::DirectionalLight: return FName(TEXT("GKit.Lighting.DirectionalLight"));
+		case EGKitLightingType::SkyLight: return FName(TEXT("GKit.Lighting.SkyLight"));
+		case EGKitLightingType::SkyAtmosphere: return FName(TEXT("GKit.Lighting.SkyAtmosphere"));
+		case EGKitLightingType::HeightFog: return FName(TEXT("GKit.Lighting.HeightFog"));
+		case EGKitLightingType::PostProcess: return FName(TEXT("GKit.Lighting.PostProcess"));
+		default: return NAME_None;
+		}
+	}
+
+	TArray<AActor*> GetGKitLightingCandidates(const EGKitLightingType Type)
+	{
+		TArray<AActor*> Candidates;
+		UWorld* EditorWorld = GetReadyEditorWorld();
+		if (!EditorWorld)
+		{
+			return Candidates;
+		}
+
+		const FName ExpectedTag = GetActorTag(Type);
+		const FString ExpectedLabel = GetExpectedActorLabel(Type);
+		for (TActorIterator<AActor> It(EditorWorld); It; ++It)
+		{
+			AActor* Actor = *It;
+			if (!IsValid(Actor) || !FindTarget(Actor, Type))
+			{
+				continue;
+			}
+
+			const bool bHasGKitTag = Actor->Tags.Contains(ExpectedTag);
+			const bool bMatchesLegacyFallback = Actor->GetFolderPath() == FName(TEXT("Lighting"))
+				&& Actor->GetActorLabel().Equals(ExpectedLabel, ESearchCase::CaseSensitive);
+			if (bHasGKitTag || bMatchesLegacyFallback)
+			{
+				Candidates.Add(Actor);
+			}
+		}
+		return Candidates;
+	}
+
+	UClass* GetActorClass(const EGKitLightingType Type)
+	{
+		switch (Type)
+		{
+		case EGKitLightingType::DirectionalLight: return ADirectionalLight::StaticClass();
+		case EGKitLightingType::SkyLight: return ASkyLight::StaticClass();
+		case EGKitLightingType::SkyAtmosphere: return ASkyAtmosphere::StaticClass();
+		case EGKitLightingType::HeightFog: return AExponentialHeightFog::StaticClass();
+		case EGKitLightingType::PostProcess: return APostProcessVolume::StaticClass();
+		default: return nullptr;
+		}
+	}
+
+	FVector GetInitialLocation(const EGKitLightingType Type)
+	{
+		switch (Type)
+		{
+		case EGKitLightingType::DirectionalLight: return FVector(0.0, 0.0, 0.0);
+		case EGKitLightingType::SkyLight: return FVector(0.0, 0.0, 100.0);
+		case EGKitLightingType::SkyAtmosphere: return FVector(0.0, 0.0, 200.0);
+		case EGKitLightingType::HeightFog: return FVector(0.0, 0.0, 300.0);
+		case EGKitLightingType::PostProcess: return FVector(0.0, 0.0, 400.0);
+		default: return FVector::ZeroVector;
+		}
+	}
+
 	void AddDirectionalSettings(TArray<FLightingSetting>& Settings, UDirectionalLightComponent* Light, const UGKitLightingPreset& Preset)
 	{
-		AddSetting(Settings, TEXT("Location"), Light->GetComponentLocation(), Preset.DirectionalLightLocation, [Light](const FVector& V) { Light->SetWorldLocation(V); });
 		AddSetting(Settings, TEXT("Rotation"), Light->GetComponentRotation(), Preset.DirectionalLightRotation, [Light](const FRotator& V) { Light->SetWorldRotation(V); });
 		AddSetting(Settings, TEXT("Scale"), Light->GetComponentScale(), Preset.DirectionalLightScale, [Light](const FVector& V) { Light->SetWorldScale3D(V); });
 		AddSetting(Settings, TEXT("Mobility"), Light->Mobility.GetValue(), Preset.DirectionalLightMobility.GetValue(), [Light](EComponentMobility::Type V) { Light->SetMobility(V); });
@@ -276,7 +391,6 @@ namespace
 
 	void AddSkyLightSettings(TArray<FLightingSetting>& Settings, USkyLightComponent* Light, const UGKitLightingPreset& Preset)
 	{
-		AddSetting(Settings, TEXT("Location"), Light->GetComponentLocation(), Preset.SkyLightLocation, [Light](const FVector& V) { Light->SetWorldLocation(V); });
 		AddSetting(Settings, TEXT("Mobility"), Light->Mobility.GetValue(), Preset.SkyLightMobility.GetValue(), [Light](EComponentMobility::Type V) { Light->SetMobility(V); });
 		AddSetting(Settings, TEXT("Intensity"), Light->Intensity, Preset.SkyLightIntensity, [Light](float V) { Light->SetIntensity(V); });
 		AddSetting(Settings, TEXT("Light Color"), Light->GetLightColor(), Preset.SkyLightColor, [Light](const FLinearColor& V) { Light->SetLightColor(V); });
@@ -292,7 +406,6 @@ namespace
 
 	void AddSkyAtmosphereSettings(TArray<FLightingSetting>& Settings, USkyAtmosphereComponent* Atmosphere, const UGKitLightingPreset& Preset)
 	{
-		AddSetting(Settings, TEXT("Location"), Atmosphere->GetComponentLocation(), Preset.SkyAtmosphereLocation, [Atmosphere](const FVector& V) { Atmosphere->SetWorldLocation(V); });
 		AddSetting(Settings, TEXT("Transform Mode"), Atmosphere->TransformMode, Preset.SkyAtmosphereTransformMode, [Atmosphere](ESkyAtmosphereTransformMode V) { Atmosphere->TransformMode = V; });
 		AddSetting(Settings, TEXT("Bottom Radius"), Atmosphere->BottomRadius, Preset.SkyAtmosphereBottomRadius, [Atmosphere](float V) { Atmosphere->SetBottomRadius(V); });
 		AddSetting(Settings, TEXT("Ground Albedo"), Atmosphere->GroundAlbedo, Preset.SkyAtmosphereGroundAlbedo, [Atmosphere](const FColor& V) { Atmosphere->SetGroundAlbedo(V); });
@@ -318,7 +431,6 @@ namespace
 
 	void AddHeightFogSettings(TArray<FLightingSetting>& Settings, UExponentialHeightFogComponent* Fog, const UGKitLightingPreset& Preset)
 	{
-		AddSetting(Settings, TEXT("Location"), Fog->GetComponentLocation(), Preset.FogLocation, [Fog](const FVector& V) { Fog->SetWorldLocation(V); });
 		AddSetting(Settings, TEXT("Mobility"), Fog->Mobility.GetValue(), Preset.FogMobility.GetValue(), [Fog](EComponentMobility::Type V) { Fog->SetMobility(V); });
 		AddSetting(Settings, TEXT("Fog Density"), Fog->FogDensity, Preset.FogDensity, [Fog](float V) { Fog->SetFogDensity(V); });
 		AddSetting(Settings, TEXT("Fog Height Falloff"), Fog->FogHeightFalloff, Preset.FogHeightFalloff, [Fog](float V) { Fog->SetFogHeightFalloff(V); });
@@ -425,79 +537,119 @@ namespace
 	FGKitLightingOperationResult MakeCheckResult(AActor* Actor, const EGKitLightingType Type, const TArray<FLightingSetting>& Settings)
 	{
 		FGKitLightingOperationResult Result;
+		Result.Type = Type;
+		Result.TargetActorLabel = Actor->GetActorLabel();
 		Result.bSucceeded = true;
-		const int32 DifferenceCount = GetDifferences(Settings);
-		if (DifferenceCount == 0)
+		Result.DifferenceCount = GetDifferences(Settings);
+		Result.MatchCount = Settings.Num() - Result.DifferenceCount;
+		Result.Properties.Reserve(Settings.Num());
+		for (const FLightingSetting& Setting : Settings)
 		{
-			Result.Message = FText::Format(
-				NSLOCTEXT("GKitLightingTools", "LightingCheckMatches", "Check {0} on '{1}': all {2} profile settings match."),
-				FText::FromString(GetTypeName(Type)), FText::FromString(Actor->GetActorLabel()), FText::AsNumber(Settings.Num()));
+			Result.Properties.Add(Setting.Value);
 		}
-		else
-		{
-			Result.Message = FText::Format(
-				NSLOCTEXT("GKitLightingTools", "LightingCheckDiffs", "Check {0} on '{1}': {2} of {3} settings differ.\n{4}"),
-				FText::FromString(GetTypeName(Type)), FText::FromString(Actor->GetActorLabel()), FText::AsNumber(DifferenceCount),
-				FText::AsNumber(Settings.Num()), FText::FromString(FormatDifferences(Settings)));
-		}
+		Result.Message = FText::Format(
+			NSLOCTEXT("GKitLightingTools", "LightingCheckSummary", "Checked {0}: {1} matching, {2} different."),
+			FText::FromString(Actor->GetActorLabel()), FText::AsNumber(Result.MatchCount), FText::AsNumber(Result.DifferenceCount));
 		return Result;
 	}
 }
 
-int32 FGKitLightingEditorTools::GetSelectedActorCount()
+FGKitLightingActorStatus FGKitLightingEditorTools::GetActorStatus(const EGKitLightingType Type)
 {
-	TArray<AActor*> Actors;
-	GetSelectedActor(Actors);
-	return Actors.Num();
-}
-
-AActor* FGKitLightingEditorTools::GetSingleSelectedActor()
-{
-	TArray<AActor*> Actors;
-	return GetSelectedActor(Actors);
-}
-
-bool FGKitLightingEditorTools::CanOperateOnSelection(const EGKitLightingType Type)
-{
-	AActor* Actor = GetSingleSelectedActor();
-	return Actor && FindTarget(Actor, Type) != nullptr;
-}
-
-FText FGKitLightingEditorTools::GetSelectionStatus()
-{
-	TArray<AActor*> Actors;
-	AActor* Actor = GetSelectedActor(Actors);
-	if (Actors.Num() > 1)
+	FGKitLightingActorStatus Status;
+	for (AActor* Actor : GetGKitLightingCandidates(Type))
 	{
-		return FText::Format(NSLOCTEXT("GKitLightingTools", "MultipleActorsSelected", "Selected actors: {0}. Select exactly one Actor; lighting operations are disabled."), FText::AsNumber(Actors.Num()));
-	}
-	if (!Actor)
-	{
-		return NSLOCTEXT("GKitLightingTools", "NoActorSelected", "Selected Actor: none. Select one lighting Actor or an Actor with a matching component.");
+		Status.Candidates.Add(Actor);
 	}
 
-	TArray<FString> SupportedTypes;
-	for (const EGKitLightingType Type : { EGKitLightingType::DirectionalLight, EGKitLightingType::SkyLight, EGKitLightingType::SkyAtmosphere, EGKitLightingType::HeightFog, EGKitLightingType::PostProcess })
+	TArray<AActor*> SelectedActors;
+	for (AActor* Actor : GetSelectedActors())
 	{
 		if (FindTarget(Actor, Type))
 		{
-			SupportedTypes.Add(GetTypeName(Type));
+			SelectedActors.Add(Actor);
 		}
 	}
-	const FString SupportSummary = SupportedTypes.IsEmpty() ? TEXT("no supported lighting component") : FString::Join(SupportedTypes, TEXT(", "));
-	return FText::Format(NSLOCTEXT("GKitLightingTools", "SelectedActorStatus", "Selected Actor: {0}. Available operations: {1}."), FText::FromString(Actor->GetActorLabel()), FText::FromString(SupportSummary));
+
+	if (SelectedActors.Num() == 1)
+	{
+		Status.TargetActor = SelectedActors[0];
+		Status.bTargetFromSelection = true;
+	}
+	else if (SelectedActors.Num() > 1)
+	{
+		Status.bAmbiguous = true;
+	}
+	else if (Status.Candidates.Num() == 1)
+	{
+		Status.TargetActor = Status.Candidates[0];
+	}
+	else if (Status.Candidates.Num() > 1)
+	{
+		Status.bAmbiguous = true;
+	}
+
+	AActor* TargetActor = Status.TargetActor.Get();
+	if (Status.Candidates.Num() > 1)
+	{
+		Status.StatusText = FText::Format(NSLOCTEXT("GKitLightingTools", "MultipleFound", "Multiple Found ({0})"), FText::AsNumber(Status.Candidates.Num()));
+	}
+	else if (SelectedActors.Num() > 1)
+	{
+		Status.StatusText = FText::Format(NSLOCTEXT("GKitLightingTools", "MultipleSelected", "Multiple Selected ({0})"), FText::AsNumber(SelectedActors.Num()));
+	}
+	else if (TargetActor)
+	{
+		Status.StatusText = Status.bTargetFromSelection && Status.Candidates.IsEmpty()
+			? NSLOCTEXT("GKitLightingTools", "SelectedCompatibleActor", "Found · selected Actor")
+			: NSLOCTEXT("GKitLightingTools", "Found", "Found");
+		Status.TargetLabel = FText::FromString(TargetActor->GetActorLabel());
+	}
+	else
+	{
+		Status.StatusText = NSLOCTEXT("GKitLightingTools", "NotFound", "Not Found");
+	}
+
+	if (Status.Candidates.Num() > 1 && TargetActor)
+	{
+		Status.TargetLabel = FText::Format(NSLOCTEXT("GKitLightingTools", "SelectedFromMultiple", "Selected: {0}"), FText::FromString(TargetActor->GetActorLabel()));
+	}
+
+	Status.bCanCreate = Status.Candidates.IsEmpty() && !TargetActor && !Status.bAmbiguous;
+	return Status;
+}
+
+bool FGKitLightingEditorTools::CanCheck(const EGKitLightingType Type)
+{
+	const FGKitLightingActorStatus Status = GetActorStatus(Type);
+	return !Status.bAmbiguous && Status.TargetActor.IsValid();
+}
+
+bool FGKitLightingEditorTools::CanSetup(const EGKitLightingType Type)
+{
+	return CanCheck(Type);
+}
+
+bool FGKitLightingEditorTools::CanSelect(const EGKitLightingType Type)
+{
+	const FGKitLightingActorStatus Status = GetActorStatus(Type);
+	return Status.TargetActor.IsValid() || !Status.Candidates.IsEmpty();
+}
+
+bool FGKitLightingEditorTools::CanCreate(const EGKitLightingType Type)
+{
+	return GetActorStatus(Type).bCanCreate;
 }
 
 FGKitLightingOperationResult FGKitLightingEditorTools::CheckSelected(const EGKitLightingType Type)
 {
 	FGKitLightingOperationResult Result;
-	TArray<AActor*> Actors;
-	AActor* Actor = GetSelectedActor(Actors);
-	if (!Actor)
+	Result.Type = Type;
+	const FGKitLightingActorStatus Status = GetActorStatus(Type);
+	AActor* Actor = Status.TargetActor.Get();
+	if (!Actor || Status.bAmbiguous)
 	{
-		Result.Message = Actors.Num() > 1
-			? FText::Format(NSLOCTEXT("GKitLightingTools", "ChooseOneActor", "Select one Actor before checking {0}; {1} Actors are selected."), FText::FromString(GetTypeName(Type)), FText::AsNumber(Actors.Num()))
-			: FText::Format(NSLOCTEXT("GKitLightingTools", "SelectActorToCheck", "Select one Actor before checking {0}."), FText::FromString(GetTypeName(Type)));
+		Result.Message = Status.StatusText;
 		return Result;
 	}
 
@@ -521,13 +673,12 @@ FGKitLightingOperationResult FGKitLightingEditorTools::CheckSelected(const EGKit
 FGKitLightingOperationResult FGKitLightingEditorTools::SetupSelected(const EGKitLightingType Type)
 {
 	FGKitLightingOperationResult Result;
-	TArray<AActor*> Actors;
-	AActor* Actor = GetSelectedActor(Actors);
-	if (!Actor)
+	Result.Type = Type;
+	const FGKitLightingActorStatus Status = GetActorStatus(Type);
+	AActor* Actor = Status.TargetActor.Get();
+	if (!Actor || Status.bAmbiguous)
 	{
-		Result.Message = Actors.Num() > 1
-			? FText::Format(NSLOCTEXT("GKitLightingTools", "ChooseOneActorSetup", "Select one Actor before setting up {0}; {1} Actors are selected."), FText::FromString(GetTypeName(Type)), FText::AsNumber(Actors.Num()))
-			: FText::Format(NSLOCTEXT("GKitLightingTools", "SelectActorToSetup", "Select one Actor before setting up {0}."), FText::FromString(GetTypeName(Type)));
+		Result.Message = Status.StatusText;
 		return Result;
 	}
 
@@ -550,7 +701,9 @@ FGKitLightingOperationResult FGKitLightingEditorTools::SetupSelected(const EGKit
 	if (DifferenceCount == 0)
 	{
 		Result.bSucceeded = true;
-		Result.Message = FText::Format(NSLOCTEXT("GKitLightingTools", "AlreadyConfigured", "Setup {0} on '{1}': no changes needed; all {2} profile settings already match."), FText::FromString(GetTypeName(Type)), FText::FromString(Actor->GetActorLabel()), FText::AsNumber(Settings.Num()));
+		Result.TargetActorLabel = Actor->GetActorLabel();
+		Result.MatchCount = Settings.Num();
+		Result.Message = FText::Format(NSLOCTEXT("GKitLightingTools", "AlreadyConfigured", "{0}: No Changes Needed."), FText::FromString(Actor->GetActorLabel()));
 		return Result;
 	}
 
@@ -559,7 +712,7 @@ FGKitLightingOperationResult FGKitLightingEditorTools::SetupSelected(const EGKit
 	Target->Modify();
 	for (FLightingSetting& Setting : Settings)
 	{
-		if (!Setting.bMatches)
+		if (!Setting.Value.bMatches)
 		{
 			Setting.Apply();
 		}
@@ -574,6 +727,135 @@ FGKitLightingOperationResult FGKitLightingEditorTools::SetupSelected(const EGKit
 
 	Result.bSucceeded = true;
 	Result.bChanged = true;
-	Result.Message = FText::Format(NSLOCTEXT("GKitLightingTools", "SetupComplete", "Setup {0} on '{1}': applied {2} changed settings. Other lighting Actors and components were not changed."), FText::FromString(GetTypeName(Type)), FText::FromString(Actor->GetActorLabel()), FText::AsNumber(DifferenceCount));
+	Result.TargetActorLabel = Actor->GetActorLabel();
+	Result.DifferenceCount = DifferenceCount;
+	Result.MatchCount = Settings.Num() - DifferenceCount;
+	Result.Message = FText::Format(NSLOCTEXT("GKitLightingTools", "SetupComplete", "{0}: updated {1} properties."), FText::FromString(Actor->GetActorLabel()), FText::AsNumber(DifferenceCount));
 	return Result;
+}
+
+FGKitLightingOperationResult FGKitLightingEditorTools::CreateActor(const EGKitLightingType Type)
+{
+	FGKitLightingOperationResult Result;
+	Result.Type = Type;
+	const FGKitLightingActorStatus Status = GetActorStatus(Type);
+	if (!Status.bCanCreate)
+	{
+		Result.Message = Status.StatusText.IsEmpty()
+			? NSLOCTEXT("GKitLightingTools", "CreateAlreadyExists", "A matching lighting Actor already exists. Select it or resolve the multiple matches before creating another.")
+			: Status.StatusText;
+		return Result;
+	}
+
+	UGKitLightingPreset* Preset = LoadDefaultPreset();
+	if (!Preset)
+	{
+		Result.Message = NSLOCTEXT("GKitLightingTools", "MissingPresetCreate", "DA_GKitLighting_Default could not be loaded; no Actor was created.");
+		return Result;
+	}
+
+	if (!GEditor)
+	{
+		Result.Message = NSLOCTEXT("GKitLightingTools", "NoEditorCreate", "Unreal Editor is unavailable; no Actor was created.");
+		return Result;
+	}
+
+	UWorld* EditorWorld = GEditor->GetEditorWorldContext().World();
+	ULevel* CurrentLevel = EditorWorld ? EditorWorld->GetCurrentLevel() : nullptr;
+	UClass* ActorClass = GetActorClass(Type);
+	if (!EditorWorld || !CurrentLevel || !ActorClass)
+	{
+		Result.Message = NSLOCTEXT("GKitLightingTools", "NoEditorWorldCreate", "An editable current level is required; no Actor was created.");
+		return Result;
+	}
+
+	const FVector Location = GetInitialLocation(Type);
+	const FRotator Rotation = FRotator::ZeroRotator;
+	FScopedTransaction Transaction(FText::Format(
+		NSLOCTEXT("GKitLightingTools", "CreateLightingActorTransaction", "Create GKit {0}"),
+		FText::FromString(GetTypeName(Type))));
+	CurrentLevel->Modify();
+	CurrentLevel->MarkPackageDirty();
+
+	FActorSpawnParameters SpawnParameters;
+	SpawnParameters.OverrideLevel = CurrentLevel;
+	SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	SpawnParameters.ObjectFlags |= RF_Transactional;
+	AActor* Actor = EditorWorld->SpawnActor(ActorClass, &Location, &Rotation, SpawnParameters);
+	if (!Actor)
+	{
+		Transaction.Cancel();
+		Result.Message = NSLOCTEXT("GKitLightingTools", "SpawnLightingActorFailed", "Unreal could not create the lighting Actor.");
+		return Result;
+	}
+
+	Actor->Modify();
+	Actor->SetActorLabel(GetExpectedActorLabel(Type));
+	Actor->SetFolderPath(FName(TEXT("Lighting")));
+	Actor->Tags.AddUnique(GetActorTag(Type));
+
+	UObject* Target = nullptr;
+	TArray<FLightingSetting> Settings;
+	if (!BuildSettings(Actor, Type, *Preset, Target, Settings))
+	{
+		EditorWorld->DestroyActor(Actor);
+		Result.Message = NSLOCTEXT("GKitLightingTools", "CreatedActorNoComponent", "The Actor was created without the expected lighting component and was removed.");
+		return Result;
+	}
+
+	Target->Modify();
+	for (FLightingSetting& Setting : Settings)
+	{
+		if (!Setting.Value.bMatches)
+		{
+			Setting.Apply();
+			++Result.DifferenceCount;
+		}
+	}
+	Target->PostEditChange();
+	Actor->PostEditMove(true);
+	Actor->MarkPackageDirty();
+	CurrentLevel->MarkPackageDirty();
+	ULevel::LevelDirtiedEvent.Broadcast();
+
+	if (GEditor)
+	{
+		GEditor->SelectNone(false, true);
+		GEditor->SelectActor(Actor, true, true, true);
+		GEditor->MoveViewportCamerasToActor(*Actor, true);
+		GEditor->RedrawLevelEditingViewports();
+	}
+
+	Result.bSucceeded = true;
+	Result.bChanged = true;
+	Result.TargetActorLabel = Actor->GetActorLabel();
+	Result.Message = FText::Format(
+		NSLOCTEXT("GKitLightingTools", "CreateLightingActorSuccess", "Created {0} with the default preset."),
+		FText::FromString(Actor->GetActorLabel()));
+	return Result;
+}
+
+bool FGKitLightingEditorTools::SelectActor(const EGKitLightingType Type, AActor* SpecificActor)
+{
+	if (!GEditor)
+	{
+		return false;
+	}
+
+	const FGKitLightingActorStatus Status = GetActorStatus(Type);
+	AActor* Actor = SpecificActor;
+	if (!Actor)
+	{
+		Actor = Status.TargetActor.Get();
+	}
+	if (!IsValid(Actor) || !FindTarget(Actor, Type))
+	{
+		return false;
+	}
+
+	GEditor->SelectNone(false, true);
+	GEditor->SelectActor(Actor, true, true, true);
+	GEditor->MoveViewportCamerasToActor(*Actor, true);
+	GEditor->RedrawLevelEditingViewports();
+	return true;
 }

@@ -4,8 +4,10 @@
 #include "Application/Configuration/GKitApplicationConfig.h"
 #include "Application/Configuration/GKitApplicationConfigLibrary.h"
 #include "Application/Configuration/GKitProjectSettings.h"
+#include "Containers/Ticker.h"
 #include "Input/GKitInputProfile.h"
 #include "Engine/Blueprint.h"
+#include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "Editor.h"
@@ -21,6 +23,8 @@
 #include "Styling/AppStyle.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SComboButton.h"
+#include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SExpandableArea.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Layout/SWidgetSwitcher.h"
@@ -79,8 +83,14 @@ namespace
 
 void SGKitDevPanel::Construct(const FArguments& InArgs)
 {
-	LastLightingResultMessage = FText::FromString(TEXT("No lighting check or setup has been run."));
+	LightingReportStatusMessage = NSLOCTEXT("GKitDevTools", "LightingReady", "Select a Lighting Actor or create a GKit default Actor, then run Check.");
 	EditorSelectionChangedHandle = USelection::SelectionChangedEvent.AddSP(this, &SGKitDevPanel::OnEditorSelectionChanged);
+	MapOpenedHandle = FEditorDelegates::OnMapOpened.AddSP(this, &SGKitDevPanel::OnMapOpened);
+	if (GEngine)
+	{
+		LevelActorAddedHandle = GEngine->OnLevelActorAdded().AddSP(this, &SGKitDevPanel::OnLevelActorAdded);
+		LevelActorDeletedHandle = GEngine->OnLevelActorDeleted().AddSP(this, &SGKitDevPanel::OnLevelActorDeleted);
+	}
 	ChildSlot
 	[
 		SNew(SVerticalBox)
@@ -112,6 +122,7 @@ void SGKitDevPanel::Construct(const FArguments& InArgs)
 		]
 	];
 	TabSwitcher->SetActiveWidgetIndex(static_cast<int32>(ActiveTab));
+	RefreshLightingRows(false);
 }
 
 SGKitDevPanel::~SGKitDevPanel()
@@ -119,6 +130,21 @@ SGKitDevPanel::~SGKitDevPanel()
 	if (EditorSelectionChangedHandle.IsValid())
 	{
 		USelection::SelectionChangedEvent.Remove(EditorSelectionChangedHandle);
+	}
+	if (MapOpenedHandle.IsValid())
+	{
+		FEditorDelegates::OnMapOpened.Remove(MapOpenedHandle);
+	}
+	if (GEngine)
+	{
+		if (LevelActorAddedHandle.IsValid())
+		{
+			GEngine->OnLevelActorAdded().Remove(LevelActorAddedHandle);
+		}
+		if (LevelActorDeletedHandle.IsValid())
+		{
+			GEngine->OnLevelActorDeleted().Remove(LevelActorDeletedHandle);
+		}
 	}
 }
 
@@ -265,62 +291,30 @@ TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
 					SNew(SVerticalBox)
 					+ SVerticalBox::Slot().AutoHeight().Padding(2)
 					[
-						MakeActionButton(
-							FText::FromString(TEXT("Open Default Lighting Preset")),
-							FText::FromString(TEXT("Open the GKit default level-lighting Data Asset for editing.")),
-							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenDefaultLightingPresetClicked))
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+						[
+							MakeActionButton(
+								FText::FromString(TEXT("Open Default Lighting Preset")),
+								FText::FromString(TEXT("Open the GKit default level-lighting Data Asset for editing.")),
+								FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenDefaultLightingPresetClicked))
+						]
+						+ SHorizontalBox::Slot().AutoWidth().Padding(2)
+						[
+							MakeCompactLightingButton(
+								FText::FromString(TEXT("Refresh")),
+								FText::FromString(TEXT("Rescan loaded Actors in the current Editor World.")),
+								FOnClicked::CreateSP(this, &SGKitDevPanel::OnRefreshLightingClicked),
+								true)
+						]
 					]
 					+ SVerticalBox::Slot().AutoHeight().Padding(2)
 					[
-						SNew(STextBlock)
-						.Text(this, &SGKitDevPanel::GetLightingSelectionStatusText)
-						.AutoWrapText(true)
+						SAssignNew(LightingRowsBox, SVerticalBox)
 					]
 					+ SVerticalBox::Slot().AutoHeight().Padding(2)
 					[
-						SNew(STextBlock)
-						.Text(this, &SGKitDevPanel::GetLastLightingResultText)
-						.AutoWrapText(true)
-					]
-					+ SVerticalBox::Slot().AutoHeight().Padding(2)
-					[
-						BuildLightingTypeSection(
-							FText::FromString(TEXT("Directional Light")),
-							FText::FromString(TEXT("Check Directional Light")),
-							FText::FromString(TEXT("Setup Directional Light")),
-							EGKitLightingType::DirectionalLight)
-					]
-					+ SVerticalBox::Slot().AutoHeight().Padding(2)
-					[
-						BuildLightingTypeSection(
-							FText::FromString(TEXT("SkyLight")),
-							FText::FromString(TEXT("Check SkyLight")),
-							FText::FromString(TEXT("Setup SkyLight")),
-							EGKitLightingType::SkyLight)
-					]
-					+ SVerticalBox::Slot().AutoHeight().Padding(2)
-					[
-						BuildLightingTypeSection(
-							FText::FromString(TEXT("Sky Atmosphere")),
-							FText::FromString(TEXT("Check Sky Atmosphere")),
-							FText::FromString(TEXT("Setup Sky Atmosphere")),
-							EGKitLightingType::SkyAtmosphere)
-					]
-					+ SVerticalBox::Slot().AutoHeight().Padding(2)
-					[
-						BuildLightingTypeSection(
-							FText::FromString(TEXT("Exponential Height Fog")),
-							FText::FromString(TEXT("Check Height Fog")),
-							FText::FromString(TEXT("Setup Height Fog")),
-							EGKitLightingType::HeightFog)
-					]
-					+ SVerticalBox::Slot().AutoHeight().Padding(2)
-					[
-						BuildLightingTypeSection(
-							FText::FromString(TEXT("Post Process")),
-							FText::FromString(TEXT("Check Post Process")),
-							FText::FromString(TEXT("Setup Post Process")),
-							EGKitLightingType::PostProcess)
+						SAssignNew(LightingReportBox, SVerticalBox)
 					],
 					true)
 			]
@@ -355,38 +349,158 @@ TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
 		];
 }
 
-TSharedRef<SWidget> SGKitDevPanel::BuildLightingTypeSection(const FText& Title, const FText& CheckLabel, const FText& SetupLabel, const EGKitLightingType Type)
+TSharedRef<SWidget> SGKitDevPanel::BuildLightingActorRow(const EGKitLightingType Type)
 {
-	const FText CheckToolTip = FText::Format(
-		FText::FromString(TEXT("Compare the selected Actor's {0} settings with DA_GKitLighting_Default and show each difference. This action does not change the Actor or level.")),
-		Title);
-	const FText SetupToolTip = FText::Format(
-		FText::FromString(TEXT("Apply only the {0} settings from DA_GKitLighting_Default to the selected Actor/component. Supports Undo and leaves other lighting Actors untouched.")),
-		Title);
-	return MakeExpandableSection(
-		Title,
-		SNew(SHorizontalBox)
-		+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+	FText TypeName;
+	switch (Type)
+	{
+	case EGKitLightingType::DirectionalLight: TypeName = FText::FromString(TEXT("Directional Light")); break;
+	case EGKitLightingType::SkyLight: TypeName = FText::FromString(TEXT("SkyLight")); break;
+	case EGKitLightingType::SkyAtmosphere: TypeName = FText::FromString(TEXT("Sky Atmosphere")); break;
+	case EGKitLightingType::HeightFog: TypeName = FText::FromString(TEXT("Exponential Height Fog")); break;
+	case EGKitLightingType::PostProcess: TypeName = FText::FromString(TEXT("Post Process")); break;
+	default: TypeName = FText::FromString(TEXT("Lighting")); break;
+	}
+
+	const FGKitLightingActorStatus* CachedStatus = LightingStatuses.Find(Type);
+	const bool bHasCandidates = CachedStatus && CachedStatus->Candidates.Num() > 1;
+	const bool bCanCheck = FGKitLightingEditorTools::CanCheck(Type);
+	const bool bCanSetup = FGKitLightingEditorTools::CanSetup(Type);
+	const bool bCanSelect = FGKitLightingEditorTools::CanSelect(Type);
+	const bool bCanCreate = FGKitLightingEditorTools::CanCreate(Type);
+
+	TSharedRef<SWidget> SelectControl = bHasCandidates
+		? BuildLightingActorPicker(Type)
+		: MakeCompactLightingButton(
+			FText::FromString(TEXT("Select")),
+			FText::FromString(TEXT("Select and focus the matching GKit lighting Actor in the active level.")),
+			FOnClicked::CreateSP(this, &SGKitDevPanel::OnSelectLightingActorClicked, Type),
+			bCanSelect);
+
+	return SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(FMargin(4, 1))
 		[
-			MakeLightingActionButton(CheckLabel, CheckToolTip, FOnClicked::CreateSP(this, &SGKitDevPanel::OnCheckLightingSettingsClicked, Type), Type)
+			SNew(SVerticalBox)
+			+ SVerticalBox::Slot().AutoHeight()
+			[
+				SNew(STextBlock)
+				.Text(TypeName)
+				.Font(FAppStyle::Get().GetFontStyle("SmallFont"))
+			]
+			+ SVerticalBox::Slot().AutoHeight()
+			[
+				SNew(STextBlock)
+				.Text_Lambda([this, Type]() { return GetLightingStatusText(Type); })
+				.Font(FAppStyle::Get().GetFontStyle("SmallFont"))
+				.Clipping(EWidgetClipping::ClipToBounds)
+				.ToolTipText_Lambda([this, Type]() { return GetLightingActorNameText(Type); })
+			]
 		]
-		+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(2)
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(1)
 		[
-			MakeLightingActionButton(SetupLabel, SetupToolTip, FOnClicked::CreateSP(this, &SGKitDevPanel::OnSetupLightingSettingsClicked, Type), Type)
-		],
-		true);
+			MakeCompactLightingButton(
+				FText::FromString(TEXT("Check")),
+				FText::FromString(TEXT("Compare the resolved Actor with DA_GKitLighting_Default and show property differences below. No settings are changed.")),
+				FOnClicked::CreateSP(this, &SGKitDevPanel::OnCheckLightingSettingsClicked, Type),
+				bCanCheck)
+		]
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(1)
+		[
+			MakeCompactLightingButton(
+				FText::FromString(TEXT("Setup")),
+				FText::FromString(TEXT("Apply only differing profile settings to the resolved Actor. Location is preserved and Undo is available.")),
+				FOnClicked::CreateSP(this, &SGKitDevPanel::OnSetupLightingSettingsClicked, Type),
+				bCanSetup)
+		]
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(1)
+		[
+			SelectControl
+		]
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(1)
+		[
+			MakeCompactLightingButton(
+				FText::FromString(TEXT("Create")),
+				FText::FromString(TEXT("Create the missing standard Unreal Lighting Actor at its default offset, in the Lighting folder, with its GKit tag and preset settings. No existing Actor is modified.")),
+				FOnClicked::CreateSP(this, &SGKitDevPanel::OnCreateLightingActorClicked, Type),
+				bCanCreate)
+		];
 }
 
-TSharedRef<SWidget> SGKitDevPanel::MakeLightingActionButton(const FText& Label, const FText& ToolTip, FOnClicked OnClicked, const EGKitLightingType Type) const
+TSharedRef<SWidget> SGKitDevPanel::BuildLightingActorPicker(const EGKitLightingType Type)
 {
-	return SNew(SButton)
-		.IsEnabled_Lambda([this, Type]() { return CanRunLightingOperation(Type); })
-		.OnClicked(OnClicked)
-		.HAlign(HAlign_Fill)
-		.ContentPadding(FMargin(8, 5))
-		.ToolTipText(ToolTip)
+	return SNew(SBox)
+		.MinDesiredWidth(75.0f)
+		.HeightOverride(24.0f)
 		[
-			SNew(STextBlock).Text(Label).Justification(ETextJustify::Center).AutoWrapText(true)
+			SNew(SComboButton)
+			.HasDownArrow(false)
+			.ButtonStyle(FAppStyle::Get(), "Button")
+			.ContentPadding(FMargin(3, 1))
+			.ToolTipText(FText::FromString(TEXT("Choose a specific matching Actor to select and focus. Setup remains disabled until a single target is selected.")))
+			.OnGetMenuContent_Lambda([this, Type]() { return BuildLightingCandidateMenu(Type); })
+			.ButtonContent()
+			[
+				SNew(STextBlock).Text(FText::FromString(TEXT("Select"))).Justification(ETextJustify::Center)
+			]
+		];
+}
+
+TSharedRef<SWidget> SGKitDevPanel::BuildLightingCandidateMenu(const EGKitLightingType Type)
+{
+	const FGKitLightingActorStatus Status = FGKitLightingEditorTools::GetActorStatus(Type);
+	TSharedRef<SVerticalBox> Options = SNew(SVerticalBox);
+	TSet<AActor*> AddedActors;
+	for (const TWeakObjectPtr<AActor>& Candidate : Status.Candidates)
+	{
+		AActor* Actor = Candidate.Get();
+		if (!IsValid(Actor) || AddedActors.Contains(Actor))
+		{
+			continue;
+		}
+		AddedActors.Add(Actor);
+		Options->AddSlot().AutoHeight().Padding(1)
+		[
+			SNew(SButton)
+				.HAlign(HAlign_Left)
+				.ToolTipText(FText::FromString(Actor->GetPathName()))
+				.OnClicked(FOnClicked::CreateSP(this, &SGKitDevPanel::OnSelectSpecificLightingActorClicked, Type, TWeakObjectPtr<AActor>(Actor)))
+			[
+				SNew(STextBlock).Text(FText::FromString(Actor->GetActorLabel())).AutoWrapText(false)
+			]
+		];
+	}
+
+	if (AActor* Target = Status.TargetActor.Get(); IsValid(Target) && !AddedActors.Contains(Target))
+	{
+		Options->AddSlot().AutoHeight().Padding(1)
+		[
+			SNew(SButton)
+				.HAlign(HAlign_Left)
+				.ToolTipText(FText::FromString(Target->GetPathName()))
+				.OnClicked(FOnClicked::CreateSP(this, &SGKitDevPanel::OnSelectSpecificLightingActorClicked, Type, TWeakObjectPtr<AActor>(Target)))
+			[
+				SNew(STextBlock).Text(FText::FromString(Target->GetActorLabel())).AutoWrapText(false)
+			]
+		];
+	}
+	return Options;
+}
+
+TSharedRef<SWidget> SGKitDevPanel::MakeCompactLightingButton(const FText& Label, const FText& ToolTip, FOnClicked OnClicked, const bool bEnabled) const
+{
+	return SNew(SBox)
+		.MinDesiredWidth(75.0f)
+		.HeightOverride(24.0f)
+		[
+			SNew(SButton)
+				.IsEnabled(bEnabled)
+				.OnClicked(OnClicked)
+				.HAlign(HAlign_Fill)
+				.ContentPadding(FMargin(2, 1))
+				.ToolTipText(ToolTip)
+			[
+				SNew(STextBlock).Text(Label).Justification(ETextJustify::Center).Font(FAppStyle::Get().GetFontStyle("SmallFont")).AutoWrapText(false)
+			]
 		];
 }
 
@@ -840,40 +954,346 @@ FReply SGKitDevPanel::OnOpenDefaultLightingPresetClicked()
 	return FReply::Handled();
 }
 
+FReply SGKitDevPanel::OnRefreshLightingClicked()
+{
+	RefreshLightingRows();
+	LightingReportStatusMessage = FText::FromString(TEXT("Loaded lighting Actors rescanned."));
+	RefreshLightingReport();
+	return FReply::Handled();
+}
+
 FReply SGKitDevPanel::OnCheckLightingSettingsClicked(const EGKitLightingType Type)
 {
 	const FGKitLightingOperationResult Result = FGKitLightingEditorTools::CheckSelected(Type);
-	LastLightingResultMessage = Result.Message;
-	ReportAction(Result.Message, Result.bSucceeded);
+	if (Result.bSucceeded)
+	{
+		LightingCheckReport = Result;
+		LightingReportTarget = FGKitLightingEditorTools::GetActorStatus(Type).TargetActor;
+		bHasLightingCheckReport = true;
+		LightingReportStatusMessage = Result.Message;
+	}
+	else
+	{
+		ClearLightingReport(Result.Message);
+	}
+	RefreshLightingReport();
 	return FReply::Handled();
 }
 
 FReply SGKitDevPanel::OnSetupLightingSettingsClicked(const EGKitLightingType Type)
 {
 	const FGKitLightingOperationResult Result = FGKitLightingEditorTools::SetupSelected(Type);
-	LastLightingResultMessage = Result.Message;
-	ReportAction(Result.Message, Result.bSucceeded);
+	ClearLightingReport(Result.Message);
+	RefreshLightingRows(false);
 	return FReply::Handled();
 }
 
-FText SGKitDevPanel::GetLightingSelectionStatusText() const
+FReply SGKitDevPanel::OnCreateLightingActorClicked(const EGKitLightingType Type)
 {
-	return FGKitLightingEditorTools::GetSelectionStatus();
+	const FGKitLightingOperationResult Result = FGKitLightingEditorTools::CreateActor(Type);
+	ClearLightingReport(Result.Message);
+	RefreshLightingRows(false);
+	return FReply::Handled();
 }
 
-FText SGKitDevPanel::GetLastLightingResultText() const
+FReply SGKitDevPanel::OnSelectLightingActorClicked(const EGKitLightingType Type)
 {
-	return FText::Format(FText::FromString(TEXT("Last lighting operation: {0}")), LastLightingResultMessage);
+	const FGKitLightingActorStatus Status = FGKitLightingEditorTools::GetActorStatus(Type);
+	AActor* Target = Status.TargetActor.Get();
+	if (!Target && Status.Candidates.Num() == 1)
+	{
+		Target = Status.Candidates[0].Get();
+	}
+	if (Target && FGKitLightingEditorTools::SelectActor(Type, Target))
+	{
+		RefreshLightingRows();
+		LightingReportStatusMessage = FText::Format(FText::FromString(TEXT("Selected and focused {0}.")), FText::FromString(Target->GetActorLabel()));
+		RefreshLightingReport();
+	}
+	else
+	{
+		LightingReportStatusMessage = Status.StatusText;
+		RefreshLightingReport();
+	}
+	return FReply::Handled();
 }
 
-bool SGKitDevPanel::CanRunLightingOperation(const EGKitLightingType Type) const
+FReply SGKitDevPanel::OnSelectSpecificLightingActorClicked(const EGKitLightingType Type, const TWeakObjectPtr<AActor> Actor)
 {
-	return FGKitLightingEditorTools::CanOperateOnSelection(Type);
+	if (Actor.IsValid() && FGKitLightingEditorTools::SelectActor(Type, Actor.Get()))
+	{
+		RefreshLightingRows();
+		LightingReportStatusMessage = FText::Format(FText::FromString(TEXT("Selected and focused {0}.")), FText::FromString(Actor->GetActorLabel()));
+		RefreshLightingReport();
+	}
+	else
+	{
+		LightingReportStatusMessage = FText::FromString(TEXT("The selected lighting Actor is no longer available."));
+		RefreshLightingReport();
+	}
+	return FReply::Handled();
+}
+
+void SGKitDevPanel::OnShowAllLightingPropertiesChanged(const ECheckBoxState NewState)
+{
+	bShowAllLightingProperties = NewState == ECheckBoxState::Checked;
+	RefreshLightingReport();
+}
+
+void SGKitDevPanel::RefreshLightingRows(const bool bClearReportIfTargetChanged)
+{
+	static const EGKitLightingType LightingTypes[] =
+	{
+		EGKitLightingType::DirectionalLight,
+		EGKitLightingType::SkyLight,
+		EGKitLightingType::SkyAtmosphere,
+		EGKitLightingType::HeightFog,
+		EGKitLightingType::PostProcess
+	};
+
+	for (const EGKitLightingType Type : LightingTypes)
+	{
+		LightingStatuses.Add(Type, FGKitLightingEditorTools::GetActorStatus(Type));
+	}
+
+	if (bClearReportIfTargetChanged && bHasLightingCheckReport)
+	{
+		const FGKitLightingActorStatus* CurrentStatus = LightingStatuses.Find(LightingCheckReport.Type);
+		const TWeakObjectPtr<AActor> CurrentTarget = CurrentStatus ? CurrentStatus->TargetActor : TWeakObjectPtr<AActor>();
+		if (!LightingReportTarget.IsValid() || CurrentTarget != LightingReportTarget)
+		{
+			ClearLightingReport(NSLOCTEXT("GKitDevTools", "LightingReportStale", "Check report cleared because the resolved Actor changed."));
+		}
+	}
+
+	if (LightingRowsBox.IsValid())
+	{
+		LightingRowsBox->ClearChildren();
+		for (const EGKitLightingType Type : LightingTypes)
+		{
+			LightingRowsBox->AddSlot().AutoHeight().Padding(FMargin(1, 1))
+			[
+				BuildLightingActorRow(Type)
+			];
+		}
+	}
+
+	RefreshLightingReport();
+	Invalidate(EInvalidateWidgetReason::Layout | EInvalidateWidgetReason::Paint);
+}
+
+void SGKitDevPanel::RefreshLightingReport()
+{
+	if (!LightingReportBox.IsValid())
+	{
+		return;
+	}
+
+	LightingReportBox->ClearChildren();
+	if (!bHasLightingCheckReport)
+	{
+		LightingReportBox->AddSlot().AutoHeight().Padding(FMargin(4, 2))
+		[
+			SNew(STextBlock)
+			.Text(LightingReportStatusMessage)
+			.AutoWrapText(true)
+			.Font(FAppStyle::Get().GetFontStyle("SmallFont"))
+		];
+		return;
+	}
+
+	const FText TypeName = [&]()
+	{
+		switch (LightingCheckReport.Type)
+		{
+		case EGKitLightingType::DirectionalLight: return FText::FromString(TEXT("Directional Light"));
+		case EGKitLightingType::SkyLight: return FText::FromString(TEXT("SkyLight"));
+		case EGKitLightingType::SkyAtmosphere: return FText::FromString(TEXT("Sky Atmosphere"));
+		case EGKitLightingType::HeightFog: return FText::FromString(TEXT("Exponential Height Fog"));
+		case EGKitLightingType::PostProcess: return FText::FromString(TEXT("Post Process"));
+		default: return FText::FromString(TEXT("Lighting"));
+		}
+	}();
+	const FText Summary = FText::Format(
+		FText::FromString(TEXT("{0} | {1} | {2} matching, {3} different")),
+		FText::FromString(LightingCheckReport.TargetActorLabel),
+		TypeName,
+		FText::AsNumber(LightingCheckReport.MatchCount),
+		FText::AsNumber(LightingCheckReport.DifferenceCount));
+	LightingReportBox->AddSlot().AutoHeight().Padding(FMargin(4, 2))
+	[
+		SNew(STextBlock)
+		.Text(Summary)
+		.Font(FAppStyle::Get().GetFontStyle("SmallBoldFont"))
+		.ToolTipText(FText::Format(FText::FromString(TEXT("Actor: {0}\nType: {1}")),
+			FText::FromString(LightingCheckReport.TargetActorLabel), TypeName))
+	];
+	LightingReportBox->AddSlot().AutoHeight().Padding(FMargin(4, 2))
+	[
+		SNew(SCheckBox)
+		.IsChecked(bShowAllLightingProperties ? ECheckBoxState::Checked : ECheckBoxState::Unchecked)
+		.OnCheckStateChanged(this, &SGKitDevPanel::OnShowAllLightingPropertiesChanged)
+		.ToolTipText(FText::FromString(TEXT("Show matching properties as well as differences.")))
+		[
+			SNew(STextBlock).Text(FText::FromString(TEXT("Show All Properties"))).Font(FAppStyle::Get().GetFontStyle("SmallFont"))
+		]
+	];
+
+	TSharedRef<SVerticalBox> Table = SNew(SVerticalBox);
+	TSharedRef<SHorizontalBox> Header = SNew(SHorizontalBox);
+	AddLightingReportCell(Header, FText::FromString(TEXT("Property")), 0.32f, FText::FromString(TEXT("Property compared with the Lighting Preset.")));
+	AddLightingReportCell(Header, FText::FromString(TEXT("Current")), 0.34f, FText::FromString(TEXT("Current value on the target Actor/component.")));
+	AddLightingReportCell(Header, FText::FromString(TEXT("Expected")), 0.34f, FText::FromString(TEXT("Expected value from DA_GKitLighting_Default.")));
+	Table->AddSlot().AutoHeight().Padding(FMargin(2, 1))[Header];
+
+	for (const FGKitLightingPropertyValue& Property : LightingCheckReport.Properties)
+	{
+		if (Property.bMatches && !bShowAllLightingProperties)
+		{
+			continue;
+		}
+
+		TSharedRef<SHorizontalBox> Row = SNew(SHorizontalBox);
+		AddLightingReportCell(Row, FText::FromString(Property.Property), 0.32f, FText::FromString(Property.Property), !Property.bMatches);
+		AddLightingReportCell(Row, FText::FromString(Property.Current), 0.34f, FText::FromString(Property.CurrentTooltip.IsEmpty() ? Property.Current : Property.CurrentTooltip), !Property.bMatches);
+		AddLightingReportCell(Row, FText::FromString(Property.Expected), 0.34f, FText::FromString(Property.ExpectedTooltip.IsEmpty() ? Property.Expected : Property.ExpectedTooltip), !Property.bMatches);
+		Table->AddSlot().AutoHeight().Padding(FMargin(2, 1))[Row];
+	}
+
+	LightingReportBox->AddSlot().AutoHeight().Padding(FMargin(2, 2))
+	[
+		SNew(SBox)
+		.MaxDesiredHeight(220.0f)
+		[
+			SNew(SScrollBox)
+			+ SScrollBox::Slot()[Table]
+		]
+	];
+}
+
+void SGKitDevPanel::ClearLightingReport(const FText& StatusMessage)
+{
+	bHasLightingCheckReport = false;
+	LightingCheckReport = FGKitLightingOperationResult();
+	LightingReportTarget.Reset();
+	LightingReportStatusMessage = StatusMessage;
+	RefreshLightingReport();
+}
+
+FText SGKitDevPanel::GetLightingStatusText(const EGKitLightingType Type) const
+{
+	if (const FGKitLightingActorStatus* Status = LightingStatuses.Find(Type))
+	{
+		FString StatusText = Status->StatusText.ToString();
+		if (!Status->TargetLabel.IsEmpty())
+		{
+			StatusText += TEXT(" | ");
+			StatusText += Status->TargetLabel.ToString();
+		}
+		else if (Status->Candidates.Num() > 1)
+		{
+			TArray<FString> CandidateLabels;
+			for (const TWeakObjectPtr<AActor>& Candidate : Status->Candidates)
+			{
+				if (const AActor* Actor = Candidate.Get())
+				{
+					CandidateLabels.Add(Actor->GetActorLabel());
+				}
+			}
+			if (!CandidateLabels.IsEmpty())
+			{
+				StatusText += TEXT(" | ");
+				StatusText += FString::Join(CandidateLabels, TEXT(", "));
+			}
+		}
+		return FText::FromString(StatusText);
+	}
+	return NSLOCTEXT("GKitDevTools", "LightingStatusUnavailable", "Not Found");
+}
+
+FText SGKitDevPanel::GetLightingActorNameText(const EGKitLightingType Type) const
+{
+	if (const FGKitLightingActorStatus* Status = LightingStatuses.Find(Type))
+	{
+		if (AActor* Target = Status->TargetActor.Get())
+		{
+			return FText::FromString(FString::Printf(TEXT("Actor: %s\nPath: %s"), *Target->GetActorLabel(), *Target->GetPathName()));
+		}
+
+		TArray<FString> Labels;
+		for (const TWeakObjectPtr<AActor>& Candidate : Status->Candidates)
+		{
+			if (AActor* Actor = Candidate.Get())
+			{
+				Labels.Add(Actor->GetActorLabel());
+			}
+		}
+		if (!Labels.IsEmpty())
+		{
+			return FText::FromString(FString::Join(Labels, TEXT(" · ")));
+		}
+	}
+	return FText::GetEmpty();
+}
+
+void SGKitDevPanel::AddLightingReportCell(TSharedRef<SHorizontalBox> Row, const FText& Value, const float Width, const FText& ToolTip, const bool bDifferent) const
+{
+	Row->AddSlot().FillWidth(Width).Padding(FMargin(3, 1))
+	[
+		SNew(STextBlock)
+		.Text(Value)
+		.ToolTipText(ToolTip)
+		.AutoWrapText(false)
+		.Clipping(EWidgetClipping::ClipToBounds)
+		.Font(FAppStyle::Get().GetFontStyle("SmallFont"))
+		.ColorAndOpacity(bDifferent ? FSlateColor(FLinearColor(0.92f, 0.68f, 0.36f, 1.0f)) : FSlateColor::UseForeground())
+	];
 }
 
 void SGKitDevPanel::OnEditorSelectionChanged(UObject* /*NewSelection*/)
 {
-	Invalidate(EInvalidateWidgetReason::Layout | EInvalidateWidgetReason::Paint);
+	ScheduleLightingRefresh();
+}
+
+void SGKitDevPanel::OnLevelActorListChanged()
+{
+	ScheduleLightingRefresh();
+}
+
+void SGKitDevPanel::OnLevelActorAdded(AActor* /*Actor*/)
+{
+	ScheduleLightingRefresh();
+}
+
+void SGKitDevPanel::OnLevelActorDeleted(AActor* /*Actor*/)
+{
+	ScheduleLightingRefresh();
+}
+
+void SGKitDevPanel::OnMapOpened(const FString& /*Filename*/, const bool /*bAsTemplate*/)
+{
+	ClearLightingReport(NSLOCTEXT("GKitDevTools", "LightingMapOpened", "Level changed. Run Check to compare the lighting preset."));
+	ScheduleLightingRefresh();
+}
+
+void SGKitDevPanel::ScheduleLightingRefresh()
+{
+	if (bLightingRefreshQueued)
+	{
+		return;
+	}
+
+	bLightingRefreshQueued = true;
+	FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateSP(this, &SGKitDevPanel::HandleDeferredLightingRefresh),
+		0.0f);
+}
+
+bool SGKitDevPanel::HandleDeferredLightingRefresh(float /*DeltaTime*/)
+{
+	bLightingRefreshQueued = false;
+	RefreshLightingRows();
+	return false;
 }
 
 FReply SGKitDevPanel::OnOpenInputProfileClicked()

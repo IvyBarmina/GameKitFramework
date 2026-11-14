@@ -19,9 +19,6 @@ class GAMEKITFRAMEWORK_API UGKitLightingPreset : public UDataAsset
 
 public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Directional Light|Transform")
-	FVector DirectionalLightLocation = FVector(0.0, 0.0, 150.0);
-
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Directional Light|Transform")
 	FRotator DirectionalLightRotation = FRotator(-16.0, -30.0, 130.0);
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Directional Light|Transform")
@@ -78,9 +75,6 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Directional Light|Component", meta = (ClampMin = "0.0"))
 	float DirectionalLightSourceSoftAngle = 20.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Sky Light|Transform")
-	FVector SkyLightLocation = FVector(0.0, 0.0, 150.0);
-
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Sky Light|Component")
 	TEnumAsByte<EComponentMobility::Type> SkyLightMobility = EComponentMobility::Movable;
 
@@ -113,9 +107,6 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Sky Light|Component")
 	bool bSkyLightCastShadows = false;
-
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Sky Atmosphere|Transform")
-	FVector SkyAtmosphereLocation = FVector(0.0, 0.0, 150.0);
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Sky Atmosphere|Planet")
 	ESkyAtmosphereTransformMode SkyAtmosphereTransformMode = ESkyAtmosphereTransformMode::PlanetTopAtAbsoluteWorldOrigin;
@@ -173,9 +164,6 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Sky Atmosphere|Art Direction")
 	float TransmittanceMinLightElevationAngle = -90.0f;
-
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Exponential Height Fog|Transform")
-	FVector FogLocation = FVector(0.0, 0.0, 150.0);
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Exponential Height Fog|Component")
 	TEnumAsByte<EComponentMobility::Type> FogMobility = EComponentMobility::Movable;
