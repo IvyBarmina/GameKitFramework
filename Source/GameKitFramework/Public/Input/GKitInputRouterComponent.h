@@ -7,12 +7,16 @@
 #include "GKitInputRouterComponent.generated.h"
 
 class UEnhancedInputLocalPlayerSubsystem;
+class UEnhancedInputComponent;
+class UInputAction;
+class UInputComponent;
 class UGKitInputProfile;
 class UGKitUIFlowSubsystem;
 class UInputMappingContext;
 class ULocalPlayer;
 class APlayerController;
 class APawn;
+struct FInputActionValue;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitInputAvailabilityChangedSignature, bool, bAvailable);
 
@@ -70,8 +74,17 @@ private:
 	FSoftObjectPath ResolvedProfilePath;
 	TWeakObjectPtr<ULocalPlayer> CachedLocalPlayer;
 	TWeakObjectPtr<UEnhancedInputLocalPlayerSubsystem> CachedInputSubsystem;
+	TWeakObjectPtr<UEnhancedInputComponent> LoadingConfirmInputComponent;
+	TWeakObjectPtr<UInputAction> LoadingConfirmAction;
+	TWeakObjectPtr<UInputComponent> CachedInputComponent;
+	TWeakObjectPtr<UEnhancedInputComponent> GameplayBackInputComponent;
+	TWeakObjectPtr<UInputAction> GameplayBackAction;
 	TWeakObjectPtr<UGKitApplicationSubsystem> ApplicationSubsystem;
 	TWeakObjectPtr<UGKitUIFlowSubsystem> UIFlowSubsystem;
+	uint32 LoadingConfirmBindingHandle = 0;
+	uint32 GameplayBackBindingHandle = 0;
+	bool bHasLoadingConfirmBinding = false;
+	bool bHasGameplayBackBinding = false;
 
 	bool bInspectInputEnabled = false;
 	bool bCinematicInputEnabled = false;
@@ -88,6 +101,10 @@ private:
 	void BindApplicationSubsystem();
 	void BindLocalPlayerSubsystems();
 	UGKitInputProfile* ResolveInputProfile();
+	void RefreshLoadingConfirmBinding(EGKitApplicationPhase Phase);
+	void RemoveLoadingConfirmBinding();
+	void RefreshGameplayBackBinding(EGKitApplicationPhase Phase);
+	void RemoveGameplayBackBinding();
 	void ReconcileMappingContexts(EGKitApplicationPhase Phase, const FGKitUIFlowPolicy& Policy, bool bHasActiveFlowEntry);
 	void RemoveManagedMappingContexts();
 	void SetAvailability(bool bGameplayAvailable, bool bInteractionAvailable);
@@ -102,4 +119,6 @@ private:
 
 	UFUNCTION()
 	void HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn);
+	void HandleLoadingConfirmAction(const FInputActionValue& Value);
+	void HandleGameplayBackAction(const FInputActionValue& Value);
 };

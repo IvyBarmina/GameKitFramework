@@ -93,7 +93,7 @@ bool UGKitApplicationSubsystem::BeginTravel(TSoftObjectPtr<UWorld> Map, EGKitWor
  SetPhase(EGKitApplicationPhase::Loading);
  if (UGKitUIFlowSubsystem* UI = Flow())
  {
-  UI->SetGameplayInputAvailable(false);
+  UI->SetGameplayInputAvailable(false, true);
   UI->SetPresentationInputSuppressed(true);
  }
  Overlay->FadeToColor(FLinearColor::Black, 0.35f);

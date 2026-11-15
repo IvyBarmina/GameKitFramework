@@ -20,6 +20,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Flow", meta=(DisplayName="Register Flow Stacks"))
 	void RegisterFlowStacks(UCommonActivatableWidgetStack* InWindowStack, UCommonActivatableWidgetStack* InModalStack);
 
+	/** Handles an Enhanced Input Back action that CommonUI did not consume. The Blueprint event is raised only when both Flow stacks are empty. */
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Navigation", meta=(DisplayName="Handle Unhandled Back Action"))
+	bool HandleUnhandledBackAction();
+
 	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Layers")
 	void RegisterHUDLayer(UPanelWidget* InLayer);
 
@@ -62,6 +66,10 @@ public:
 
 	UFUNCTION(BlueprintImplementableEvent, Category="GKit|UI|Root|HUD")
 	void OnGameplayHUDVisibilityChanged(bool bVisible);
+
+	/** Root-specific behavior for Back when no Window or Modal is open. Implement this in the authored Root Blueprint. */
+	UFUNCTION(BlueprintImplementableEvent, Category="GKit|UI|Root|Navigation")
+	void OnBackRequestedWithNoActiveEntries();
 
 protected:
 	virtual void NativeDestruct() override;

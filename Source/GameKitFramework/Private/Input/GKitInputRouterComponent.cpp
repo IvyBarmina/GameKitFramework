@@ -6,9 +6,13 @@
 #include "Input/GKitInputProfile.h"
 #include "Engine/GameInstance.h"
 #include "Engine/LocalPlayer.h"
+#include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "GameFramework/PlayerController.h"
+#include "InputAction.h"
 #include "InputMappingContext.h"
+#include "Presentation/UI/GKitUIRootHostComponent.h"
+#include "Presentation/UI/GKitUIRootWidget.h"
 #include "Presentation/UI/GKitUIFlowSubsystem.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogGKitInputRouter, Log, All);
@@ -48,7 +52,9 @@ void UGKitInputRouterComponent::TickComponent(
 	ULocalPlayer* CurrentLocalPlayer = PlayerController && PlayerController->IsLocalController()
 		? PlayerController->GetLocalPlayer()
 		: nullptr;
-	if (CurrentLocalPlayer != CachedLocalPlayer.Get())
+	UInputComponent* CurrentInputComponent = PlayerController ? PlayerController->InputComponent : nullptr;
+	if (CurrentLocalPlayer != CachedLocalPlayer.Get()
+		|| CurrentInputComponent != CachedInputComponent.Get())
 	{
 		RefreshInputRouting();
 	}
@@ -75,11 +81,14 @@ void UGKitInputRouterComponent::EndPlay(const EEndPlayReason::Type EndPlayReason
 	}
 
 	RemoveManagedMappingContexts();
+	RemoveLoadingConfirmBinding();
+	RemoveGameplayBackBinding();
 	RestoreControllerInputState();
 	ApplicationSubsystem.Reset();
 	UIFlowSubsystem.Reset();
 	CachedInputSubsystem.Reset();
 	CachedLocalPlayer.Reset();
+	CachedInputComponent.Reset();
 
 	Super::EndPlay(EndPlayReason);
 }
@@ -121,6 +130,7 @@ void UGKitInputRouterComponent::BindApplicationSubsystem()
 void UGKitInputRouterComponent::BindLocalPlayerSubsystems()
 {
 	APlayerController* PlayerController = GetLocalPlayerController();
+	CachedInputComponent = PlayerController ? PlayerController->InputComponent : nullptr;
 	ULocalPlayer* CurrentLocalPlayer = PlayerController ? PlayerController->GetLocalPlayer() : nullptr;
 	ULocalPlayer* PreviousLocalPlayer = CachedLocalPlayer.Get();
 	UEnhancedInputLocalPlayerSubsystem* CurrentInputSubsystem = CurrentLocalPlayer
@@ -217,6 +227,8 @@ void UGKitInputRouterComponent::RefreshInputRouting()
 	if (!PlayerController || !PlayerController->GetLocalPlayer() || !InputSubsystem)
 	{
 		RemoveManagedMappingContexts();
+		RemoveLoadingConfirmBinding();
+		RemoveGameplayBackBinding();
 		SetAvailability(false, false);
 		return;
 	}
@@ -236,8 +248,113 @@ void UGKitInputRouterComponent::RefreshInputRouting()
 	}
 
 	ResolveInputProfile();
+	RefreshLoadingConfirmBinding(Phase);
+	RefreshGameplayBackBinding(Phase);
 	ReconcileMappingContexts(Phase, Policy, bHasActiveFlowEntry);
 	ApplyCursorVisibility(Phase, Policy, bHasActiveFlowEntry);
+}
+
+void UGKitInputRouterComponent::RefreshLoadingConfirmBinding(const EGKitApplicationPhase Phase)
+{
+	APlayerController* PlayerController = GetLocalPlayerController();
+	UEnhancedInputComponent* EnhancedInput = PlayerController
+		? Cast<UEnhancedInputComponent>(PlayerController->InputComponent)
+		: nullptr;
+	UInputAction* DesiredAction = Phase == EGKitApplicationPhase::Loading && ActiveInputProfile
+		? ActiveInputProfile->ConfirmAction.LoadSynchronous()
+		: nullptr;
+
+	if (bHasLoadingConfirmBinding
+		&& LoadingConfirmInputComponent.Get() == EnhancedInput
+		&& LoadingConfirmAction.Get() == DesiredAction)
+	{
+		return;
+	}
+
+	RemoveLoadingConfirmBinding();
+	if (!EnhancedInput || !DesiredAction)
+	{
+		return;
+	}
+
+	const FEnhancedInputActionEventBinding& Binding = EnhancedInput->BindAction(
+		DesiredAction,
+		ETriggerEvent::Started,
+		this,
+		&ThisClass::HandleLoadingConfirmAction);
+	LoadingConfirmInputComponent = EnhancedInput;
+	LoadingConfirmAction = DesiredAction;
+	LoadingConfirmBindingHandle = Binding.GetHandle();
+	bHasLoadingConfirmBinding = true;
+}
+
+void UGKitInputRouterComponent::RemoveLoadingConfirmBinding()
+{
+	if (bHasLoadingConfirmBinding)
+	{
+		if (UEnhancedInputComponent* EnhancedInput = LoadingConfirmInputComponent.Get())
+		{
+			EnhancedInput->RemoveBindingByHandle(LoadingConfirmBindingHandle);
+		}
+	}
+
+	LoadingConfirmInputComponent.Reset();
+	LoadingConfirmAction.Reset();
+	LoadingConfirmBindingHandle = 0;
+	bHasLoadingConfirmBinding = false;
+}
+
+void UGKitInputRouterComponent::RefreshGameplayBackBinding(const EGKitApplicationPhase Phase)
+{
+	APlayerController* PlayerController = GetLocalPlayerController();
+	UEnhancedInputComponent* EnhancedInput = PlayerController
+		? Cast<UEnhancedInputComponent>(PlayerController->InputComponent)
+		: nullptr;
+	const bool bBackInputPhase = Phase == EGKitApplicationPhase::Gameplay
+		|| Phase == EGKitApplicationPhase::Paused;
+	UInputAction* DesiredAction = bBackInputPhase
+		&& ActiveInputProfile
+		? ActiveInputProfile->BackAction.LoadSynchronous()
+		: nullptr;
+
+	if (bHasGameplayBackBinding
+		&& GameplayBackInputComponent.Get() == EnhancedInput
+		&& GameplayBackAction.Get() == DesiredAction)
+	{
+		return;
+	}
+
+	RemoveGameplayBackBinding();
+	if (!EnhancedInput || !DesiredAction)
+	{
+		return;
+	}
+
+	const FEnhancedInputActionEventBinding& Binding = EnhancedInput->BindAction(
+		DesiredAction,
+		ETriggerEvent::Started,
+		this,
+		&ThisClass::HandleGameplayBackAction);
+	GameplayBackInputComponent = EnhancedInput;
+	GameplayBackAction = DesiredAction;
+	GameplayBackBindingHandle = Binding.GetHandle();
+	bHasGameplayBackBinding = true;
+}
+
+void UGKitInputRouterComponent::RemoveGameplayBackBinding()
+{
+	if (bHasGameplayBackBinding)
+	{
+		if (UEnhancedInputComponent* EnhancedInput = GameplayBackInputComponent.Get())
+		{
+			EnhancedInput->RemoveBindingByHandle(GameplayBackBindingHandle);
+		}
+	}
+
+	GameplayBackInputComponent.Reset();
+	GameplayBackAction.Reset();
+	GameplayBackBindingHandle = 0;
+	bHasGameplayBackBinding = false;
 }
 
 void UGKitInputRouterComponent::ReconcileMappingContexts(
@@ -452,6 +569,56 @@ void UGKitInputRouterComponent::HandlePossessedPawnChanged(APawn*, APawn*)
 {
 	// Context ownership is LocalPlayer-scoped; refreshing after possession keeps the new Pawn in sync without re-adding duplicates.
 	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::HandleLoadingConfirmAction(const FInputActionValue&)
+{
+	if (UGKitApplicationSubsystem* Application = ApplicationSubsystem.Get())
+	{
+		if (Application->GetApplicationPhase() == EGKitApplicationPhase::Loading)
+		{
+			// The Application Subsystem owns the readiness gate and departure lifecycle.
+			Application->ContinueAfterLoad();
+		}
+	}
+}
+
+void UGKitInputRouterComponent::HandleGameplayBackAction(const FInputActionValue&)
+{
+	if (!ApplicationSubsystem.IsValid() || !UIFlowSubsystem.IsValid())
+	{
+		return;
+	}
+
+	const EGKitApplicationPhase Phase = ApplicationSubsystem->GetApplicationPhase();
+	if ((Phase != EGKitApplicationPhase::Gameplay && Phase != EGKitApplicationPhase::Paused)
+		|| bCinematicInputEnabled)
+	{
+		return;
+	}
+
+	// CommonUI consumes Back for active widgets first. If the profile action reaches Enhanced Input,
+	// delegate active-stack handling to UI Flow and use the Root only when both stacks are empty.
+	if (UIFlowSubsystem->RequestBack())
+	{
+		return;
+	}
+
+	if (Phase != EGKitApplicationPhase::Gameplay
+		|| !UIFlowSubsystem->HasNoActiveEntries()
+		|| UIFlowSubsystem->GetEffectivePolicy().InputMode == EGKitUIFlowInputMode::UIOnly)
+	{
+		return;
+	}
+
+	APlayerController* PlayerController = GetLocalPlayerController();
+	UGKitUIRootHostComponent* RootHost = PlayerController
+		? PlayerController->FindComponentByClass<UGKitUIRootHostComponent>()
+		: nullptr;
+	if (UGKitUIRootWidget* Root = RootHost ? RootHost->GetActiveUIRoot() : nullptr)
+	{
+		Root->HandleUnhandledBackAction();
+	}
 }
 
 void UGKitInputRouterComponent::SetInspectInputEnabled(const bool bEnabled)

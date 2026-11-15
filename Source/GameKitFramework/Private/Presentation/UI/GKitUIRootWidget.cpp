@@ -27,6 +27,17 @@ void UGKitUIRootWidget::RegisterFlowStacks(UCommonActivatableWidgetStack* InWind
 	Flow->RegisterStacks(RegisteredWindowStack, RegisteredModalStack);
 }
 
+bool UGKitUIRootWidget::HandleUnhandledBackAction()
+{
+	if (const UGKitUIFlowSubsystem* Flow = RegisteredFlow.Get(); !Flow || !Flow->HasNoActiveEntries())
+	{
+		return false;
+	}
+
+	OnBackRequestedWithNoActiveEntries();
+	return true;
+}
+
 void UGKitUIRootWidget::RegisterHUDLayer(UPanelWidget* InLayer) { HUDLayer = InLayer; }
 void UGKitUIRootWidget::RegisterWorldOverlayLayer(UPanelWidget* InLayer) { WorldOverlayLayer = InLayer; }
 void UGKitUIRootWidget::RegisterPersistentOverlayLayer(UPanelWidget* InLayer) { PersistentOverlayLayer = InLayer; }
