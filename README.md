@@ -23,6 +23,10 @@ Enable `GameKitFramework` in the project, open the Unreal Editor, then use **Too
 
 The current map-template initializer uses Corporate Graveyard donor levels at `/Game/CorporateGraveyard/Maps/` as its source. This is an Editor authoring dependency of that initializer, not a Runtime module dependency.
 
+## Screen Registry tags
+
+`Content/Data/Configuration/ScreenRegistryTags.ini`, beside `DA_GKitAppConfig`, contains the default `UI.Window.Frontend` and `UI.Window.Pause` routes. The Runtime module registers this directory with `GameplayTagsManager` at startup, and its `.ini` files are included in packaged builds. Add custom route tags to this file and matching entries to your Screen Registry, then restart the Editor to reload the tag source. The two built-in routes also remain registered as native gameplay tags.
+
 ## Connect as a Git submodule
 
 For this workstation's local repository:

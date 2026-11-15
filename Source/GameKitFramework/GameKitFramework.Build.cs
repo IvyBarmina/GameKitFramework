@@ -19,5 +19,9 @@ public class GameKitFramework : ModuleRules
 			"EnhancedInput",
 			"InputCore"
 		});
+
+		PrivateDependencyModuleNames.Add("Projects");
+
+		RuntimeDependencies.Add("$(PluginDir)/Content/Data/Configuration/*.ini", StagedFileType.UFS);
 	}
 }

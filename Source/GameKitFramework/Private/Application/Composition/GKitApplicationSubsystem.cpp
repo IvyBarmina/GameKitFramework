@@ -14,10 +14,15 @@
 #include "Blueprint/GameViewportSubsystem.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/PackageName.h"
+#include "NativeGameplayTags.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogGKitApplication, Log, All);
+
+// Register built-in routes when the module loads, before authored Screen Registry assets deserialize.
+UE_DEFINE_GAMEPLAY_TAG_STATIC(TAG_UI_Window_Frontend, "UI.Window.Frontend");
+UE_DEFINE_GAMEPLAY_TAG_STATIC(TAG_UI_Window_Pause, "UI.Window.Pause");
 
 UGKitApplicationSubsystem* UGKitApplicationSubsystem::GetApplication(UObject* Context)
 {
@@ -241,7 +246,7 @@ bool UGKitApplicationSubsystem::Tick(float)
   if (TargetRole == EGKitWorldRole::Frontend)
   {
    FGKitWindowRequest Request;
-   Request.Route = FGameplayTag::RequestGameplayTag(TEXT("UI.Window.Frontend"), false);
+   Request.Route = TAG_UI_Window_Frontend;
    if (!Flow()->OpenWindow(Request)) { Fail(NSLOCTEXT("GKit", "FrontendFailed", "Frontend route could not be opened.")); return true; }
   }
   Step = EStep::Revealing;
@@ -326,7 +331,7 @@ bool UGKitApplicationSubsystem::PauseGame()
  APlayerController* PC = LocalController();
  UGKitUIFlowSubsystem* UI = Flow();
  if (!PC || !PC->GetWorld() || !UI || !UI->HasRegisteredStacks() || !UI->HasNoActiveEntries()) return false;
- const FGameplayTag Tag = FGameplayTag::RequestGameplayTag(TEXT("UI.Window.Pause"), false);
+ const FGameplayTag Tag = TAG_UI_Window_Pause;
  if (!Tag.IsValid()) return false;
  bOwnsPause = !PC->GetWorld()->IsPaused();
  PauseController = PC;
