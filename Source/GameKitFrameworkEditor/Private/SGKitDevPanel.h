@@ -70,6 +70,8 @@ private:
 	FReply OnOpenLoadingPresentationClicked();
 	FReply OnOpenRouteClicked(FString RouteTag);
 	FReply OnOpenProjectSettingsClicked();
+	FReply OnCreatePluginMapTemplatesClicked();
+	FReply OnInitializeProjectApplicationConfigClicked();
 	FReply OnOpenProjectRenderingSettingsClicked();
 	FReply OnApplyRenderingBaselineClicked();
 	FReply OnOpenDefaultLightingPresetClicked();

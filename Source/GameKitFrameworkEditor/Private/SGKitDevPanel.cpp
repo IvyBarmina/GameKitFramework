@@ -16,6 +16,7 @@
 #include "Interfaces/IPluginManager.h"
 #include "ISettingsModule.h"
 #include "Lighting/GKitLightingEditorTools.h"
+#include "ProjectInitialization/GKitProjectMapTemplateLibrary.h"
 #include "Modules/ModuleManager.h"
 #include "Presentation/UI/GKitScreenRegistry.h"
 #include "Rendering/GKitRenderingBaseline.h"
@@ -167,6 +168,27 @@ TSharedRef<SWidget> SGKitDevPanel::BuildGeneralTab()
 							FOnClicked::CreateSP(this, &SGKitDevPanel::OnOpenApplicationConfigClicked))
 					]
 				)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(2)
+			[
+				MakeExpandableSection(
+					FText::FromString(TEXT("Project Map Templates")),
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Prepare GKit Map Templates")),
+							FText::FromString(TEXT("Create the cleaned plugin map templates from the named CG donor levels. Existing templates are kept unchanged.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnCreatePluginMapTemplatesClicked))
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(2)
+					[
+						MakeActionButton(
+							FText::FromString(TEXT("Initialize Project Application Config")),
+							FText::FromString(TEXT("Create or use the CG-local DA_GKitApplicationConfig, point it at existing CG maps, and assign it to GKit Project Settings. No maps are duplicated and Project Default Maps are not changed.")),
+							FOnClicked::CreateSP(this, &SGKitDevPanel::OnInitializeProjectApplicationConfigClicked))
+					],
+					true)
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(2)
 			[
@@ -922,6 +944,20 @@ FReply SGKitDevPanel::OnOpenProjectSettingsClicked()
 	const UGKitProjectSettings* ProjectSettings = GetDefault<UGKitProjectSettings>();
 	Settings->ShowViewer(TEXT("Project"), ProjectSettings->GetCategoryName(), ProjectSettings->GetSectionName());
 	ReportAction(FText::FromString(TEXT("Opened GameKit Framework Project Settings.")), true);
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnCreatePluginMapTemplatesClicked()
+{
+	const FText Report = UGKitProjectMapTemplateLibrary::CreatePluginMapTemplates();
+	ReportAction(Report, !Report.ToString().StartsWith(TEXT("Error:")));
+	return FReply::Handled();
+}
+
+FReply SGKitDevPanel::OnInitializeProjectApplicationConfigClicked()
+{
+	const FText Report = UGKitProjectMapTemplateLibrary::InitializeProjectApplicationConfig();
+	ReportAction(Report, !Report.ToString().StartsWith(TEXT("Error:")));
 	return FReply::Handled();
 }
 
