@@ -28,7 +28,7 @@ The current map-template initializer uses Corporate Graveyard donor levels at `/
 For this workstation's local repository:
 
 ```powershell
-git submodule add file:///D:/Games/EpicGames/UE/Modules/GameFrameworkKit Plugins/GameKitFramework
+git submodule add file:///D:/Games/EpicGames/UE/Modules/GameKitFramework Plugins/GameKitFramework
 ```
 
 After cloning the parent project, initialize its submodules with:
