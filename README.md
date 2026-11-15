@@ -1,0 +1,40 @@
+﻿# GameKitFramework
+
+GameKitFramework is a reusable Unreal Engine plugin with framework-level Runtime systems and opt-in Editor authoring tools.
+
+## Supported Unreal Engine version
+
+- Unreal Engine 5.8
+
+## Modules
+
+- `GameKitFramework` (`Runtime`) — application configuration and lifecycle, UI flow, input profile/router, presentation widgets, and shared framework types.
+- `GameKitFrameworkEditor` (`Editor`) — GKit Dev Tools, project/map initialization helpers, rendering baseline operations, and selected-actor lighting tools.
+
+The plugin content mount point remains `/GameKitFramework/`.
+
+## Plugin dependencies
+
+The descriptor enables the Unreal plugins `CommonUI`, `EnhancedInput`, and `NiagaraUIRenderer`. Runtime module dependencies are Unreal engine modules, including CommonUI and Enhanced Input. The Editor module uses standard Unreal Editor/Slate modules. `ModelContextProtocol` is optional, Editor-only integration; GKit Runtime does not depend on it.
+
+## Use GKit Dev Tools
+
+Enable `GameKitFramework` in the project, open the Unreal Editor, then use **Tools → GKit Dev Tools**. The panel exposes configured application/UI assets and explicit project authoring actions, including map initialization, rendering baseline application, and selected-actor lighting setup. These project changes are initiated by the developer; loading the plugin does not apply them automatically.
+
+The current map-template initializer uses Corporate Graveyard donor levels at `/Game/CorporateGraveyard/Maps/` as its source. This is an Editor authoring dependency of that initializer, not a Runtime module dependency.
+
+## Connect as a Git submodule
+
+For this workstation's local repository:
+
+```powershell
+git submodule add file:///D:/Games/EpicGames/UE/Modules/GameGrameworkKit Plugins/GameKitFramework
+```
+
+After cloning the parent project, initialize its submodules with:
+
+```powershell
+git submodule update --init --recursive
+```
+
+The `file://` source above is local to this machine. To share the plugin with other machines, configure a separately managed repository source before distributing the parent project.

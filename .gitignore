@@ -1,0 +1,16 @@
+﻿/Binaries/
+/Intermediate/
+/Saved/
+/DerivedDataCache/
+/.vs/
+/.idea/
+/.vscode/
+*.sln
+*.suo
+*.user
+*.VC.db
+*.opendb
+*.sdf
+*.opensdf
+*.tmp
+*.bak
