@@ -2,11 +2,16 @@
 
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
+#include "Gameplay/Interaction/GKitInteractionTypes.h"
 #include "Presentation/UI/GKitNotificationViewWidget.h"
 #include "GKitUIRootWidget.generated.h"
 
 class UCommonActivatableWidgetStack;
 class UPanelWidget;
+class APawn;
+class APlayerController;
+class UGKitInteractionViewWidget;
+class UGKitInteractorComponent;
 class UGKitCineShuttersWidget;
 class UGKitUIFlowSubsystem;
 
@@ -26,6 +31,10 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Layers")
 	void RegisterHUDLayer(UPanelWidget* InLayer);
+
+	/** Authored Gameplay Root seam: pass its concrete view; the Root resolves and tracks the local Pawn Interactor. */
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Interaction", meta=(DisplayName="Register Interaction View"))
+	void RegisterInteractionView(UGKitInteractionViewWidget* InInteractionView);
 
 	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Layers")
 	void RegisterWorldOverlayLayer(UPanelWidget* InLayer);
@@ -90,4 +99,14 @@ private:
 
 	void PumpNotificationQueue();
 	void HandleNotificationFinished(UGKitNotificationViewWidget* FinishedView);
+	void ResolveInteractionSource(APawn* Pawn);
+	void SetInteractionSource(UGKitInteractorComponent* InInteractor);
+	UFUNCTION()
+	void HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn);
+	UFUNCTION()
+	void HandleInteractionPresentationChanged(FGKitInteractionPresentationData PresentationData);
+	void RefreshInteractionPresentation();
+	TWeakObjectPtr<APlayerController> InteractionOwningPlayer;
+	TWeakObjectPtr<UGKitInteractorComponent> RegisteredInteractor;
+	UPROPERTY(Transient) TObjectPtr<UGKitInteractionViewWidget> InteractionView = nullptr;
 };

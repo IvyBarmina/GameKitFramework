@@ -4,7 +4,9 @@
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/PlayerController.h"
 #include "Presentation/UI/GKitCineShuttersWidget.h"
+#include "Presentation/UI/GKitInteractionViewWidget.h"
 #include "Presentation/UI/GKitUIFlowSubsystem.h"
+#include "Gameplay/Interaction/GKitInteractorComponent.h"
 #include "Widgets/CommonActivatableWidgetContainer.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogGKitUIRoot, Log, All);
@@ -25,6 +27,7 @@ void UGKitUIRootWidget::RegisterFlowStacks(UCommonActivatableWidgetStack* InWind
 	RegisteredWindowStack = InWindowStack;
 	RegisteredModalStack = InModalStack;
 	Flow->RegisterStacks(RegisteredWindowStack, RegisteredModalStack);
+	Flow->RegisterActiveUIRoot(this);
 }
 
 bool UGKitUIRootWidget::HandleUnhandledBackAction()
@@ -39,6 +42,79 @@ bool UGKitUIRootWidget::HandleUnhandledBackAction()
 }
 
 void UGKitUIRootWidget::RegisterHUDLayer(UPanelWidget* InLayer) { HUDLayer = InLayer; }
+
+void UGKitUIRootWidget::RegisterInteractionView(UGKitInteractionViewWidget* InInteractionView)
+{
+	InteractionView = InInteractionView;
+	APlayerController* OwningPlayer = GetOwningPlayer();
+	if (!InInteractionView)
+	{
+		SetInteractionSource(nullptr);
+		if (APlayerController* PreviousPlayer = InteractionOwningPlayer.Get())
+		{
+			PreviousPlayer->OnPossessedPawnChanged.RemoveDynamic(this, &ThisClass::HandlePossessedPawnChanged);
+		}
+		InteractionOwningPlayer.Reset();
+		return;
+	}
+	if (InteractionOwningPlayer.Get() != OwningPlayer)
+	{
+		if (APlayerController* PreviousPlayer = InteractionOwningPlayer.Get())
+		{
+			PreviousPlayer->OnPossessedPawnChanged.RemoveDynamic(this, &ThisClass::HandlePossessedPawnChanged);
+		}
+		InteractionOwningPlayer = OwningPlayer;
+		if (OwningPlayer)
+		{
+			OwningPlayer->OnPossessedPawnChanged.AddUniqueDynamic(this, &ThisClass::HandlePossessedPawnChanged);
+		}
+	}
+	ResolveInteractionSource(OwningPlayer ? OwningPlayer->GetPawn() : nullptr);
+}
+
+void UGKitUIRootWidget::ResolveInteractionSource(APawn* Pawn)
+{
+	SetInteractionSource(Pawn ? Pawn->FindComponentByClass<UGKitInteractorComponent>() : nullptr);
+}
+
+void UGKitUIRootWidget::SetInteractionSource(UGKitInteractorComponent* InInteractor)
+{
+	if (UGKitInteractorComponent* PreviousInteractor = RegisteredInteractor.Get())
+	{
+		if (PreviousInteractor == InInteractor)
+		{
+			RefreshInteractionPresentation();
+			return;
+		}
+		PreviousInteractor->OnPresentationDataChanged.RemoveDynamic(this, &ThisClass::HandleInteractionPresentationChanged);
+	}
+	RegisteredInteractor = InInteractor;
+	if (InInteractor)
+	{
+		InInteractor->OnPresentationDataChanged.AddUniqueDynamic(this, &ThisClass::HandleInteractionPresentationChanged);
+	}
+	RefreshInteractionPresentation();
+}
+
+void UGKitUIRootWidget::HandlePossessedPawnChanged(APawn*, APawn* NewPawn)
+{
+	ResolveInteractionSource(NewPawn);
+}
+
+void UGKitUIRootWidget::HandleInteractionPresentationChanged(const FGKitInteractionPresentationData)
+{
+	RefreshInteractionPresentation();
+}
+
+void UGKitUIRootWidget::RefreshInteractionPresentation()
+{
+	if (InteractionView)
+	{
+		const UGKitInteractorComponent* Interactor = RegisteredInteractor.Get();
+		InteractionView->SetInteractionViewData(Interactor ? Interactor->GetPresentationData() : FGKitInteractionPresentationData());
+	}
+}
+
 void UGKitUIRootWidget::RegisterWorldOverlayLayer(UPanelWidget* InLayer) { WorldOverlayLayer = InLayer; }
 void UGKitUIRootWidget::RegisterPersistentOverlayLayer(UPanelWidget* InLayer) { PersistentOverlayLayer = InLayer; }
 
@@ -70,6 +146,17 @@ void UGKitUIRootWidget::NativeDestruct()
 	bRootTearingDown = true;
 	if (CineShuttersWidget) CineShuttersWidget->CancelActiveShutters();
 	CineShuttersWidget = nullptr;
+	if (UGKitInteractorComponent* Interactor = RegisteredInteractor.Get())
+	{
+		Interactor->OnPresentationDataChanged.RemoveDynamic(this, &ThisClass::HandleInteractionPresentationChanged);
+	}
+	RegisteredInteractor.Reset();
+	if (APlayerController* OwningPlayer = InteractionOwningPlayer.Get())
+	{
+		OwningPlayer->OnPossessedPawnChanged.RemoveDynamic(this, &ThisClass::HandlePossessedPawnChanged);
+	}
+	InteractionOwningPlayer.Reset();
+	InteractionView = nullptr;
 	if (UGKitUIFlowSubsystem* Flow = RegisteredFlow.Get()) Flow->UnregisterStacks(RegisteredWindowStack, RegisteredModalStack);
 	RegisteredFlow.Reset();
 	RegisteredWindowStack = nullptr;

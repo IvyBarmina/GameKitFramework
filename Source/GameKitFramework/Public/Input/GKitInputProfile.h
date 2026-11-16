@@ -57,6 +57,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Interaction")
 	TSoftObjectPtr<UInputAction> SecondaryAction;
 
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Interaction")
+	TSoftObjectPtr<UInputAction> CursorPrimaryAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Interaction")
+	TSoftObjectPtr<UInputAction> CursorSecondaryAction;
+
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|UI")
 	TSoftObjectPtr<UInputAction> ConfirmAction;
 

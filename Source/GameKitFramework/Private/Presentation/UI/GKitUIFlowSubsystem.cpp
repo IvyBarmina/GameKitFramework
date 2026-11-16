@@ -24,6 +24,7 @@ void UGKitUIFlowSubsystem::Deinitialize()
 	UnbindStackDelegates();
 	WindowStack.Reset();
 	ModalStack.Reset();
+	ActiveUIRoot.Reset();
 	WidgetPolicies.Reset();
 	WidgetRoutes.Reset();
 	ScreenRegistry = nullptr;
@@ -69,6 +70,11 @@ void UGKitUIFlowSubsystem::RegisterStacks(
 	RefreshEffectivePolicy();
 }
 
+void UGKitUIFlowSubsystem::RegisterActiveUIRoot(UGKitUIRootWidget* InRoot)
+{
+	ActiveUIRoot = InRoot;
+}
+
 bool UGKitUIFlowSubsystem::HasNoActiveEntries() const
 {
 	const UCommonActivatableWidgetStack* Windows = WindowStack.Get();
@@ -88,6 +94,7 @@ void UGKitUIFlowSubsystem::UnregisterStacks(
 	UnbindStackDelegates();
 	WindowStack.Reset();
 	ModalStack.Reset();
+	ActiveUIRoot.Reset();
 	WidgetPolicies.Reset();
 	WidgetRoutes.Reset();
 	bGameplayInputAvailable = true;

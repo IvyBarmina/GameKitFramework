@@ -9,6 +9,7 @@
 
 class UCommonActivatableWidget;
 class UCommonActivatableWidgetStack;
+class UGKitUIRootWidget;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitWorldInteractionBlockingChangedSignature, bool, bBlocked);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FGKitEffectiveUIFlowPolicyChangedSignature, FGKitUIFlowPolicy, Policy, bool, bHasActiveFlowEntry);
@@ -32,6 +33,10 @@ public:
 
 	UFUNCTION(BlueprintPure, Category="GKit|UI|Flow|Stacks")
 	bool HasRegisteredStacks() const { return WindowStack.IsValid() && ModalStack.IsValid(); }
+
+	/** Returns the authored UI Root that registered the currently active stacks. */
+	UFUNCTION(BlueprintPure, Category="GKit|UI|Flow|Root", meta=(DisplayName="Get Active UI Root"))
+	UGKitUIRootWidget* GetActiveUIRoot() const { return ActiveUIRoot.Get(); }
 
 	/** True only for an active routed Window/Modal entry, excluding permanent Stack root content. */
 	UFUNCTION(BlueprintPure, Category="GKit|UI|Flow|Windows")
@@ -95,8 +100,12 @@ public:
 	FGKitEffectiveUIFlowPolicyChangedSignature OnEffectivePolicyChanged;
 
 private:
+	friend class UGKitUIRootWidget;
+	void RegisterActiveUIRoot(UGKitUIRootWidget* InRoot);
+
 	TWeakObjectPtr<UCommonActivatableWidgetStack> WindowStack;
 	TWeakObjectPtr<UCommonActivatableWidgetStack> ModalStack;
+	TWeakObjectPtr<UGKitUIRootWidget> ActiveUIRoot;
 	TMap<TWeakObjectPtr<UCommonActivatableWidget>, FGKitUIFlowPolicy> WidgetPolicies;
 	TMap<TWeakObjectPtr<UCommonActivatableWidget>, FGameplayTag> WidgetRoutes;
 
