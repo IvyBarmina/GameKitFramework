@@ -48,4 +48,8 @@ public:
 
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category="GKit|Interaction|Focus")
 	void NotifyInteractionFocusChanged(AActor* Interactor, bool bFocused);
+
+	/** Proximity hint is independent of Focus and interaction availability. */
+	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category="GKit|Interaction|Hint")
+	void NotifyInteractionHintChanged(AActor* Interactor, bool bHinted);
 };

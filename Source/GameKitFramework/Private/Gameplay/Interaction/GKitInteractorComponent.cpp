@@ -13,6 +13,57 @@
 #include "Input/GKitInputRouterComponent.h"
 #include "TimerManager.h"
 
+namespace
+{
+bool IsComponentReferenceSet(const FComponentReference& Reference)
+{
+	return Reference.ComponentProperty != NAME_None
+		|| !Reference.PathToComponent.IsEmpty()
+		|| Reference.OtherActor.IsValid();
+}
+
+FGKitInteractorContext ResolveInteractorContext(
+	const FGKitInteractorContext& ProfileContext,
+	const FGKitInteractorContext& ComponentContext)
+{
+	FGKitInteractorContext Result = ProfileContext;
+	if (IsComponentReferenceSet(ComponentContext.Trace.SourceComponent))
+	{
+		Result.Trace.Source = ComponentContext.Trace.Source;
+		Result.Trace.SourceComponent = ComponentContext.Trace.SourceComponent;
+	}
+	if (IsComponentReferenceSet(ComponentContext.ProximityDirect.InteractionOrigin))
+	{
+		Result.ProximityDirect.InteractionOrigin = ComponentContext.ProximityDirect.InteractionOrigin;
+	}
+	if (IsComponentReferenceSet(ComponentContext.ProximityHint.InteractionOrigin))
+	{
+		Result.ProximityHint.InteractionOrigin = ComponentContext.ProximityHint.InteractionOrigin;
+	}
+	return Result;
+}
+
+USceneComponent* ResolveConfiguredComponent(AActor* Owner, const FComponentReference& Reference)
+{
+	if (!Owner || !IsComponentReferenceSet(Reference))
+	{
+		return nullptr;
+	}
+	return Cast<USceneComponent>(Reference.GetComponent(Owner));
+}
+
+FVector ResolveConfiguredOrigin(AActor* Owner, const FComponentReference& ComponentReference)
+{
+	if (!Owner) return FVector::ZeroVector;
+	if (USceneComponent* Component = ResolveConfiguredComponent(Owner, ComponentReference);
+		IsValid(Component) && Component->GetWorld() == Owner->GetWorld())
+	{
+		return Component->GetComponentLocation();
+	}
+	return Owner->GetActorLocation();
+}
+}
+
 UGKitInteractorComponent::UGKitInteractorComponent()
 {
 	PrimaryComponentTick.bCanEverTick = false;
@@ -21,17 +72,11 @@ UGKitInteractorComponent::UGKitInteractorComponent()
 void UGKitInteractorComponent::BeginPlay()
 {
 	Super::BeginPlay();
+	ActiveContext = IsValid(InteractorProfile)
+		? ResolveInteractorContext(InteractorProfile->Context, Context)
+		: Context;
+	UpdateRefreshTimer();
 	RefreshNow();
-	if (UWorld* World = GetWorld())
-	{
-		World->GetTimerManager().SetTimer(
-			RefreshTimer,
-			this,
-			&ThisClass::RefreshNow,
-			FMath::Max(0.01f, RefreshInterval),
-			true,
-			FMath::Max(0.01f, RefreshInterval));
-	}
 }
 
 void UGKitInteractorComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -53,25 +98,93 @@ void UGKitInteractorComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 bool UGKitInteractorComponent::IsInteractionEnabled() const
 {
-	return bInteractionEnabled && bWorldInteractionAvailable;
+	return bInteractionEnabled && bWorldInteractionAvailable && !bAwaitingPossessionAfterUnpossess;
 }
 
 FVector UGKitInteractorComponent::GetInteractionOriginLocation() const
 {
-	AActor* Owner = GetOwner();
-	if (!Owner)
-	{
-		return FVector::ZeroVector;
-	}
+	return ResolveConfiguredOrigin(GetOwner(), ActiveContext.ProximityDirect.InteractionOrigin);
+}
 
-	if (UActorComponent* OriginComponent = InteractionOrigin.GetComponent(Owner))
+void UGKitInteractorComponent::SetInteractorProfile(UGKitInteractorProfile* NewProfile)
+{
+	InteractorProfile = NewProfile;
+	ApplyInteractorContext(IsValid(NewProfile)
+		? ResolveInteractorContext(NewProfile->Context, Context)
+		: Context);
+}
+
+void UGKitInteractorComponent::ApplyInteractorContext(const FGKitInteractorContext& NewContext)
+{
+	CancelActiveInputs();
+	ActiveContext = NewContext;
+	TraceSourceComponentOverride.Reset();
+	ActiveContext.Trace.Distance = FMath::Max(0.0f, ActiveContext.Trace.Distance);
+	ActiveContext.ProximityDirect.SearchRadius = FMath::Max(0.0f, ActiveContext.ProximityDirect.SearchRadius);
+	ActiveContext.ProximityHint.HintRadius = FMath::Max(0.0f, ActiveContext.ProximityHint.HintRadius);
+	ActiveContext.RefreshInterval = FMath::Max(0.01f, ActiveContext.RefreshInterval);
+	UpdateRefreshTimer();
+	if (!ActiveContext.ProximityHint.bEnabled)
 	{
-		if (const USceneComponent* SceneComponent = Cast<USceneComponent>(OriginComponent))
-		{
-			return SceneComponent->GetComponentLocation();
-		}
+		ClearHintCandidates();
 	}
-	return Owner->GetActorLocation();
+	RefreshNow();
+}
+
+void UGKitInteractorComponent::SetTraceEnabled(const bool bEnabled)
+{
+	if (ActiveContext.Trace.bEnabled == bEnabled) return;
+	CancelActiveInputs();
+	ActiveContext.Trace.bEnabled = bEnabled;
+	RefreshNow();
+}
+
+void UGKitInteractorComponent::SetTraceSource(const EGKitInteractionTraceSource Source, USceneComponent* SourceComponent)
+{
+	if (ActiveContext.Trace.Source != Source || TraceSourceComponentOverride.Get() != SourceComponent)
+	{
+		CancelActiveInputs();
+		ClearResolvedInteractionState();
+	}
+	ActiveContext.Trace.Source = Source;
+	TraceSourceComponentOverride = SourceComponent;
+	RefreshNow();
+}
+
+void UGKitInteractorComponent::SetProximityDirectEnabled(const bool bEnabled)
+{
+	if (ActiveContext.ProximityDirect.bEnabled == bEnabled) return;
+	ActiveContext.ProximityDirect.bEnabled = bEnabled;
+	RefreshNow();
+}
+
+void UGKitInteractorComponent::SetProximityHintEnabled(const bool bEnabled)
+{
+	if (ActiveContext.ProximityHint.bEnabled == bEnabled) return;
+	ActiveContext.ProximityHint.bEnabled = bEnabled;
+	if (!bEnabled) ClearHintCandidates();
+	RefreshNow();
+}
+
+TArray<AActor*> UGKitInteractorComponent::GetNearbyHintCandidates() const
+{
+	TArray<AActor*> Result;
+	Result.Reserve(NearbyHintCandidates.Num());
+	for (const TWeakObjectPtr<AActor>& Candidate : NearbyHintCandidates)
+	{
+		if (Candidate.IsValid()) Result.Add(Candidate.Get());
+	}
+	return Result;
+}
+
+void UGKitInteractorComponent::UpdateRefreshTimer()
+{
+	if (UWorld* World = GetWorld(); World && World->IsGameWorld() && HasBegunPlay())
+	{
+		World->GetTimerManager().ClearTimer(RefreshTimer);
+		const float Interval = FMath::Max(0.01f, ActiveContext.RefreshInterval);
+		World->GetTimerManager().SetTimer(RefreshTimer, this, &ThisClass::RefreshNow, Interval, true, Interval);
+	}
 }
 
 void UGKitInteractorComponent::SyncRuntimeSources()
@@ -96,8 +209,11 @@ void UGKitInteractorComponent::SyncRuntimeSources()
 
 	if (PointerController.Get() != DesiredController)
 	{
+		const bool bLostController = PointerController.IsValid() && !DesiredController;
+		CancelActiveInputs();
 		PointerController = DesiredController;
-		TargetingCandidate.Reset();
+		bAwaitingPossessionAfterUnpossess = bLostController;
+		ClearResolvedInteractionState();
 	}
 
 	UGKitInputRouterComponent* DesiredRouter = DesiredController
@@ -216,25 +332,21 @@ void UGKitInteractorComponent::SetPointerController(APlayerController* Controlle
 	// An explicit null leaves this interactor available to externally supplied targeting without
 	// silently adopting the owning Pawn's cursor controller.
 	bHasExplicitPointerController = true;
+	if (PointerController.Get() != Controller) CancelActiveInputs();
 	PointerController = Controller;
-	TargetingCandidate.Reset();
+	bAwaitingPossessionAfterUnpossess = false;
+	ClearResolvedInteractionState();
 	SyncRuntimeSources();
 	RefreshNow();
 }
 
 void UGKitInteractorComponent::SetPointerTargetingEnabled(const bool bEnabled)
 {
-	if (bPointerTargetingEnabled == bEnabled)
+	if (ActiveContext.Trace.Source != EGKitInteractionTraceSource::Cursor)
 	{
 		return;
 	}
-
-	bPointerTargetingEnabled = bEnabled;
-	if (!bPointerTargetingEnabled)
-	{
-		TargetingCandidate.Reset();
-	}
-	RefreshNow();
+	SetTraceEnabled(bEnabled);
 }
 
 void UGKitInteractorComponent::SetInteractionEnabled(const bool bEnabled)
@@ -265,36 +377,85 @@ void UGKitInteractorComponent::SetTargetingCandidate(AActor* Candidate)
 {
 	if (!IsInteractionEnabled() || !ResolveInteractableProvider(Candidate))
 	{
-		TargetingCandidate.Reset();
+		ExternalTargetingCandidate.Reset();
+		if (!ActiveContext.Trace.bEnabled)
+		{
+			TargetingCandidate.Reset();
+		}
+		RefreshNow();
 		return;
 	}
-	TargetingCandidate = Candidate;
+	ExternalTargetingCandidate = Candidate;
+	if (!ActiveContext.Trace.bEnabled)
+	{
+		TargetingCandidate = Candidate;
+	}
+	RefreshNow();
 }
 
 void UGKitInteractorComponent::ClearTargetingCandidate()
 {
-	TargetingCandidate.Reset();
+	ExternalTargetingCandidate.Reset();
+	if (!ActiveContext.Trace.bEnabled)
+	{
+		TargetingCandidate.Reset();
+	}
+	RefreshNow();
 }
 
-void UGKitInteractorComponent::UpdatePointerTargetingCandidate()
+void UGKitInteractorComponent::UpdateTraceTargetingCandidate()
 {
-	// External candidates remain untouched unless a cursor source is configured.
-	if (bPointerTargetingEnabled && PointerController.IsValid())
+	if (ActiveContext.Trace.bEnabled)
 	{
-		SetTargetingCandidate(ResolvePointerActor());
+		AActor* Candidate = ResolveTraceActor();
+		TraceCandidate = ResolveInteractableProvider(Candidate) ? Candidate : nullptr;
+		// An available Trace source owns the candidate, including a miss. An unavailable source
+		// leaves the public external targeting seam usable for NPCs and non-pointer controllers.
+		TargetingCandidate = TraceCandidate.IsValid() || IsTraceSourceAvailable()
+			? TraceCandidate
+			: ExternalTargetingCandidate;
+	}
+	else
+	{
+		TraceCandidate.Reset();
+		TargetingCandidate = ExternalTargetingCandidate;
 	}
 }
 
-AActor* UGKitInteractorComponent::ResolvePointerActor() const
+bool UGKitInteractorComponent::IsTraceSourceAvailable() const
 {
-	const APlayerController* PC = PointerController.Get();
-	if (!bPointerTargetingEnabled || !PC)
+	if (ActiveContext.Trace.Source == EGKitInteractionTraceSource::Cursor)
+	{
+		const APlayerController* Controller = PointerController.Get();
+		return Controller && Controller->IsLocalController();
+	}
+
+	AActor* Owner = GetOwner();
+	USceneComponent* SourceComponent = TraceSourceComponentOverride.Get();
+	if (!SourceComponent) SourceComponent = ResolveConfiguredComponent(Owner, ActiveContext.Trace.SourceComponent);
+	const UWorld* World = GetWorld();
+	return World && IsValid(SourceComponent) && SourceComponent->GetWorld() == World;
+}
+
+AActor* UGKitInteractorComponent::ResolveTraceActor() const
+{
+	if (!ActiveContext.Trace.bEnabled || ActiveContext.Trace.Distance <= 0.0f)
 	{
 		return nullptr;
 	}
+	return ActiveContext.Trace.Source == EGKitInteractionTraceSource::Cursor
+		? ResolveCursorActor()
+		: ResolveComponentTraceActor();
+}
+
+AActor* UGKitInteractorComponent::ResolveCursorActor() const
+{
+	const APlayerController* PC = PointerController.Get();
+	if (!ActiveContext.Trace.bEnabled || ActiveContext.Trace.Source != EGKitInteractionTraceSource::Cursor
+		|| !PC || !PC->IsLocalController()) return nullptr;
 
 	FHitResult Hit;
-	if (!PC->GetHitResultUnderCursor(TraceChannel, false, Hit))
+	if (!PC->GetHitResultUnderCursor(ActiveContext.Trace.CollisionChannel, false, Hit))
 	{
 		return nullptr;
 	}
@@ -305,9 +466,36 @@ AActor* UGKitInteractorComponent::ResolvePointerActor() const
 		return nullptr;
 	}
 
-	return FVector::Dist(GetInteractionOriginLocation(), HitActor->GetActorLocation()) <= PointerTraceDistance
+	return FVector::Dist(GetInteractionOriginLocation(), GetTargetInteractionLocation(HitActor)) <= ActiveContext.Trace.Distance
 		? HitActor
 		: nullptr;
+}
+
+AActor* UGKitInteractorComponent::ResolveComponentTraceActor() const
+{
+	AActor* Owner = GetOwner();
+	USceneComponent* SourceComponent = TraceSourceComponentOverride.Get();
+	if (!SourceComponent) SourceComponent = ResolveConfiguredComponent(Owner, ActiveContext.Trace.SourceComponent);
+	UWorld* World = GetWorld();
+	if (!World || !Owner || !IsValid(SourceComponent) || SourceComponent->GetWorld() != World)
+	{
+		return nullptr;
+	}
+
+	const FVector Start = SourceComponent->GetComponentLocation();
+	const FVector End = Start + SourceComponent->GetForwardVector() * ActiveContext.Trace.Distance;
+	FHitResult Hit;
+	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(GKitInteractionTrace), false, Owner);
+	if (AActor* SourceOwner = SourceComponent->GetOwner(); SourceOwner && SourceOwner != Owner)
+	{
+		QueryParams.AddIgnoredActor(SourceOwner);
+	}
+	if (!World->LineTraceSingleByChannel(Hit, Start, End, ActiveContext.Trace.CollisionChannel, QueryParams))
+	{
+		return nullptr;
+	}
+	AActor* HitActor = Hit.GetActor();
+	return IsValid(HitActor) ? HitActor : nullptr;
 }
 
 UObject* UGKitInteractorComponent::ResolveInteractableProvider(AActor* Candidate)
@@ -350,9 +538,33 @@ bool UGKitInteractorComponent::GetProfile(AActor* Candidate, FGKitInteractionPro
 	return true;
 }
 
+FVector UGKitInteractorComponent::GetTargetInteractionLocation(AActor* Candidate) const
+{
+	if (!IsValid(Candidate))
+	{
+		return FVector::ZeroVector;
+	}
+
+	FGKitInteractionProfile Profile;
+	if (GetProfile(Candidate, Profile))
+	{
+		return ResolveConfiguredOrigin(Candidate, Profile.InteractionOrigin);
+	}
+	return Candidate->GetActorLocation();
+}
+
 void UGKitInteractorComponent::ClearInteractionState()
 {
+	ExternalTargetingCandidate.Reset();
+	ClearResolvedInteractionState();
+	ClearHintCandidates();
+	BroadcastPresentationIfChanged();
+}
+
+void UGKitInteractorComponent::ClearResolvedInteractionState()
+{
 	TargetingCandidate.Reset();
+	TraceCandidate.Reset();
 	SetFocusedTarget(nullptr);
 	SetCurrentTarget(nullptr);
 	BroadcastPresentationIfChanged();
@@ -360,7 +572,7 @@ void UGKitInteractorComponent::ClearInteractionState()
 
 AActor* UGKitInteractorComponent::ResolveProximityActor() const
 {
-	if (!bProximityEnabled || ProximityRadius <= 0.0f)
+	if (!ActiveContext.ProximityDirect.bEnabled || ActiveContext.ProximityDirect.SearchRadius <= 0.0f)
 	{
 		return nullptr;
 	}
@@ -381,7 +593,7 @@ AActor* UGKitInteractorComponent::ResolveProximityActor() const
 		Origin,
 		FQuat::Identity,
 		Objects,
-		FCollisionShape::MakeSphere(ProximityRadius),
+		FCollisionShape::MakeSphere(ActiveContext.ProximityDirect.SearchRadius),
 		Params))
 	{
 		return nullptr;
@@ -392,12 +604,12 @@ AActor* UGKitInteractorComponent::ResolveProximityActor() const
 	for (const FOverlapResult& Overlap : Overlaps)
 	{
 		AActor* Candidate = Overlap.GetActor();
-		if (!ResolveInteractableProvider(Candidate) || !IsCandidateUsable(Candidate))
+		if (!ResolveInteractableProvider(Candidate) || !HasAvailableDirectAction(Candidate))
 		{
 			continue;
 		}
 
-		const float DistanceSq = FVector::DistSquared(Origin, Candidate->GetActorLocation());
+		const float DistanceSq = FVector::DistSquared(Origin, GetTargetInteractionLocation(Candidate));
 		if (DistanceSq < BestDistanceSq)
 		{
 			Best = Candidate;
@@ -405,6 +617,119 @@ AActor* UGKitInteractorComponent::ResolveProximityActor() const
 		}
 	}
 	return Best;
+}
+
+void UGKitInteractorComponent::UpdateHintCandidates()
+{
+	if (!ActiveContext.ProximityHint.bEnabled || !IsInteractionEnabled() || ActiveContext.ProximityHint.HintRadius <= 0.0f)
+	{
+		ClearHintCandidates();
+		return;
+	}
+
+	UWorld* World = GetWorld();
+	AActor* Owner = GetOwner();
+	if (!World || !Owner)
+	{
+		ClearHintCandidates();
+		return;
+	}
+
+	const FVector Origin = ResolveConfiguredOrigin(Owner, ActiveContext.ProximityHint.InteractionOrigin);
+	TArray<FOverlapResult> Overlaps;
+	const FCollisionObjectQueryParams ObjectTypes(FCollisionObjectQueryParams::AllObjects);
+	const FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(GKitInteractionHint), false, Owner);
+	World->OverlapMultiByObjectType(
+		Overlaps,
+		Origin,
+		FQuat::Identity,
+		ObjectTypes,
+		FCollisionShape::MakeSphere(ActiveContext.ProximityHint.HintRadius),
+		QueryParams);
+
+	TSet<TWeakObjectPtr<AActor>> NewCandidates;
+	for (const FOverlapResult& Overlap : Overlaps)
+	{
+		AActor* Candidate = Overlap.GetActor();
+		if (Candidate != Owner && IsValid(Candidate) && HasHintFeature(Candidate))
+		{
+			NewCandidates.Add(Candidate);
+		}
+	}
+
+	bool bSetChanged = false;
+	for (auto It = NearbyHintCandidates.CreateIterator(); It; ++It)
+	{
+		AActor* Previous = It->Get();
+		if (!Previous || !NewCandidates.Contains(*It))
+		{
+			if (Previous)
+			{
+				Previous->OnDestroyed.RemoveDynamic(this, &ThisClass::HandleHintActorDestroyed);
+				OnHintExited.Broadcast(Previous);
+			}
+			It.RemoveCurrent();
+			bSetChanged = true;
+		}
+	}
+	for (const TWeakObjectPtr<AActor>& CandidateRef : NewCandidates)
+	{
+		AActor* Candidate = CandidateRef.Get();
+		if (Candidate && !NearbyHintCandidates.Contains(CandidateRef))
+		{
+			NearbyHintCandidates.Add(CandidateRef);
+			Candidate->OnDestroyed.AddUniqueDynamic(this, &ThisClass::HandleHintActorDestroyed);
+			OnHintEntered.Broadcast(Candidate);
+			bSetChanged = true;
+		}
+	}
+	if (bSetChanged)
+	{
+		OnNearbyHintCandidatesChanged.Broadcast(GetNearbyHintCandidates());
+	}
+}
+
+void UGKitInteractorComponent::ClearHintCandidates()
+{
+	TArray<TWeakObjectPtr<AActor>> ActiveHintCandidates;
+	ActiveHintCandidates.Reserve(HintPresentationCandidates.Num());
+	for (const TWeakObjectPtr<AActor>& Candidate : HintPresentationCandidates)
+	{
+		ActiveHintCandidates.Add(Candidate);
+	}
+	for (const TWeakObjectPtr<AActor>& CandidateRef : ActiveHintCandidates)
+	{
+		if (AActor* Candidate = CandidateRef.Get())
+		{
+			SetHintPresentationActive(Candidate, false);
+		}
+		else
+		{
+			HintPresentationCandidates.Remove(CandidateRef);
+		}
+	}
+	if (NearbyHintCandidates.IsEmpty()) return;
+	for (const TWeakObjectPtr<AActor>& CandidateRef : NearbyHintCandidates)
+	{
+		if (AActor* Candidate = CandidateRef.Get())
+		{
+			Candidate->OnDestroyed.RemoveDynamic(this, &ThisClass::HandleHintActorDestroyed);
+			OnHintExited.Broadcast(Candidate);
+		}
+	}
+	NearbyHintCandidates.Reset();
+	OnNearbyHintCandidatesChanged.Broadcast(GetNearbyHintCandidates());
+}
+
+void UGKitInteractorComponent::HandleHintActorDestroyed(AActor* DestroyedActor)
+{
+	const TWeakObjectPtr<AActor> DestroyedRef(DestroyedActor);
+	HintPresentationCandidates.Remove(DestroyedRef);
+	if (NearbyHintCandidates.Remove(DestroyedRef) > 0)
+	{
+		OnHintExited.Broadcast(DestroyedActor);
+		OnNearbyHintCandidatesChanged.Broadcast(GetNearbyHintCandidates());
+	}
 }
 
 bool UGKitInteractorComponent::FindAction(const TArray<FGKitInteractionAction>& Actions, const EGKitInteractionSlot Slot, FGKitInteractionAction& OutAction)
@@ -420,37 +745,53 @@ bool UGKitInteractorComponent::FindAction(const TArray<FGKitInteractionAction>& 
 	return false;
 }
 
-bool UGKitInteractorComponent::IsCandidateUsable(AActor* Candidate) const
+bool UGKitInteractorComponent::IsInDirectReach(AActor* Candidate, const bool bIgnoreRange) const
+{
+	FGKitInteractionProfile Profile;
+	if (!GetProfile(Candidate, Profile) || Profile.Proximity == 0.0f) return false;
+	if (bIgnoreRange) return true;
+
+	const float Distance = FVector::Dist(GetInteractionOriginLocation(), ResolveConfiguredOrigin(Candidate, Profile.InteractionOrigin));
+	if (Profile.Proximity > 0.0f) return Distance <= Profile.Proximity;
+
+	// A negative object Proximity delegates the geometric reach to each authored Direct action.
+	if (UObject* Provider = ResolveInteractableProvider(Candidate))
+	{
+		TArray<FGKitInteractionAction> Actions;
+		IGKitInteractable::Execute_GetInteractionActions(Provider, GetOwner(), Actions);
+		for (const FGKitInteractionAction& Action : Actions)
+		{
+			if (Distance <= Action.RequiredRange) return true;
+		}
+	}
+	return false;
+}
+
+bool UGKitInteractorComponent::HasAvailableDirectAction(AActor* Candidate, const bool bIgnoreRange) const
 {
 	UObject* Provider = ResolveInteractableProvider(Candidate);
-	if (!Provider)
-	{
-		return false;
-	}
-
-	FGKitInteractionProfile Profile;
-	GetProfile(Candidate, Profile);
-	if (Profile.Proximity == 0.0f)
-	{
-		return false;
-	}
-
-	const float Distance = FVector::Dist(GetInteractionOriginLocation(), Candidate->GetActorLocation());
-	if (Profile.Proximity > 0.0f && Distance > Profile.Proximity)
-	{
-		return false;
-	}
-
+	if (!Provider || !IsInDirectReach(Candidate, bIgnoreRange)) return false;
 	TArray<FGKitInteractionAction> Actions;
 	IGKitInteractable::Execute_GetInteractionActions(Provider, GetOwner(), Actions);
+	const float Distance = FVector::Dist(GetInteractionOriginLocation(), GetTargetInteractionLocation(Candidate));
 	for (const FGKitInteractionAction& Action : Actions)
 	{
-		if (Action.bAvailable && Distance <= Action.RequiredRange)
+		if (Action.bAvailable && (bIgnoreRange || Distance <= Action.RequiredRange))
 		{
 			return true;
 		}
 	}
 	return false;
+}
+
+bool UGKitInteractorComponent::ShouldUseRemote(AActor* Candidate) const
+{
+	if (!IsValid(Candidate) || IsInDirectReach(Candidate)) return false;
+	if (ActiveContext.Trace.bEnabled && TraceCandidate.Get() == Candidate)
+	{
+		return ActiveContext.Trace.bHandleOutOfProximityAsRemote;
+	}
+	return true;
 }
 
 bool UGKitInteractorComponent::HasFocusFeature(AActor* Candidate) const
@@ -459,10 +800,16 @@ bool UGKitInteractorComponent::HasFocusFeature(AActor* Candidate) const
 	return GetProfile(Candidate, Profile) && Profile.bFocus;
 }
 
+bool UGKitInteractorComponent::HasHintFeature(AActor* Candidate) const
+{
+	FGKitInteractionProfile Profile;
+	return GetProfile(Candidate, Profile) && Profile.bHint;
+}
+
 bool UGKitInteractorComponent::GetRemoteActions(AActor* Candidate, TArray<FGKitInteractionAction>& OutActions) const
 {
 	OutActions.Reset();
-	if (!IsValid(Candidate) || IsCandidateUsable(Candidate))
+	if (!ShouldUseRemote(Candidate))
 	{
 		return false;
 	}
@@ -529,6 +876,73 @@ void UGKitInteractorComponent::NotifyProviderFocus(AActor* Candidate, const bool
 	}
 }
 
+void UGKitInteractorComponent::NotifyProviderHint(AActor* Candidate, const bool bHinted) const
+{
+	UObject* Provider = ResolveInteractableProvider(Candidate);
+	if (Provider && Provider->GetClass()->ImplementsInterface(UGKitInteractableContext::StaticClass()))
+	{
+		IGKitInteractableContext::Execute_NotifyInteractionHintChanged(Provider, GetOwner(), bHinted);
+	}
+}
+
+void UGKitInteractorComponent::SetHintPresentationActive(AActor* Candidate, const bool bActive)
+{
+	if (!IsValid(Candidate)) return;
+
+	const TWeakObjectPtr<AActor> CandidateRef(Candidate);
+	if (bActive)
+	{
+		if (NearbyHintCandidates.Contains(CandidateRef) && !HintPresentationCandidates.Contains(CandidateRef))
+		{
+			HintPresentationCandidates.Add(CandidateRef);
+			NotifyProviderHint(Candidate, true);
+		}
+	}
+	else if (HintPresentationCandidates.Remove(CandidateRef) > 0)
+	{
+		NotifyProviderHint(Candidate, false);
+	}
+}
+
+void UGKitInteractorComponent::UpdateHintPresentation()
+{
+	TSet<TWeakObjectPtr<AActor>> DesiredCandidates;
+	if (ActiveContext.ProximityHint.bEnabled && IsInteractionEnabled())
+	{
+		for (const TWeakObjectPtr<AActor>& CandidateRef : NearbyHintCandidates)
+		{
+			AActor* Candidate = CandidateRef.Get();
+			if (Candidate && HasHintFeature(Candidate)
+				&& !(ActiveContext.ProximityHint.bHideHintWhenFocused && FocusedTarget.Get() == Candidate))
+			{
+				DesiredCandidates.Add(CandidateRef);
+			}
+		}
+	}
+
+	TArray<TWeakObjectPtr<AActor>> PreviousCandidates;
+	for (const TWeakObjectPtr<AActor>& CandidateRef : HintPresentationCandidates)
+	{
+		if (!DesiredCandidates.Contains(CandidateRef)) PreviousCandidates.Add(CandidateRef);
+	}
+	for (const TWeakObjectPtr<AActor>& CandidateRef : PreviousCandidates)
+	{
+		if (AActor* Candidate = CandidateRef.Get())
+		{
+			SetHintPresentationActive(Candidate, false);
+		}
+		else
+		{
+			HintPresentationCandidates.Remove(CandidateRef);
+		}
+	}
+
+	for (const TWeakObjectPtr<AActor>& CandidateRef : DesiredCandidates)
+	{
+		SetHintPresentationActive(CandidateRef.Get(), true);
+	}
+}
+
 void UGKitInteractorComponent::SetFocusedTarget(AActor* NewTarget)
 {
 	if (NewTarget && !HasFocusFeature(NewTarget))
@@ -551,6 +965,10 @@ void UGKitInteractorComponent::SetFocusedTarget(AActor* NewTarget)
 	FocusedTarget = NewTarget;
 	if (bTargetChanged && NewTarget)
 	{
+		if (ActiveContext.ProximityHint.bHideHintWhenFocused)
+		{
+			SetHintPresentationActive(NewTarget, false);
+		}
 		NotifyProviderFocus(NewTarget, true);
 	}
 
@@ -657,10 +1075,19 @@ void UGKitInteractorComponent::RefreshNow()
 		ClearInteractionState();
 		return;
 	}
+	if (bAwaitingPossessionAfterUnpossess)
+	{
+		ClearInteractionState();
+		return;
+	}
 
-	UpdatePointerTargetingCandidate();
+	UpdateTraceTargetingCandidate();
 	AActor* Candidate = TargetingCandidate.Get();
-	const bool bCandidateOrdinary = IsCandidateUsable(Candidate);
+	const bool bCandidateOrdinary = HasAvailableDirectAction(
+		Candidate,
+		ActiveContext.Trace.bEnabled
+			&& TraceCandidate.Get() == Candidate
+			&& !ActiveContext.Trace.bHandleOutOfProximityAsRemote);
 	const bool bCandidateFocus = HasFocusFeature(Candidate);
 	const bool bCandidateRemote = HasAvailableRemoteAction(Candidate);
 	const bool bCandidateClaimsPriority = bCandidateOrdinary || bCandidateFocus || bCandidateRemote;
@@ -674,10 +1101,12 @@ void UGKitInteractorComponent::RefreshNow()
 	{
 		Resolved = ResolveProximityActor();
 	}
+	UpdateHintCandidates();
 
 	const AActor* FocusTarget = bCandidateFocus ? Candidate : (HasFocusFeature(Resolved) ? Resolved : nullptr);
 	SetFocusedTarget(const_cast<AActor*>(FocusTarget));
 	SetCurrentTarget(Resolved);
+	UpdateHintPresentation();
 }
 
 bool UGKitInteractorComponent::GetCurrentAction(const EGKitInteractionSlot Slot, FGKitInteractionAction& OutAction) const
@@ -697,9 +1126,9 @@ FGKitInteractionPresentationData UGKitInteractorComponent::GetPresentationData()
 	return Data;
 }
 
-bool UGKitInteractorComponent::ExecuteOrdinarySlotOnTarget(AActor* Target, const EGKitInteractionSlot Slot)
+bool UGKitInteractorComponent::ExecuteOrdinarySlotOnTarget(AActor* Target, const EGKitInteractionSlot Slot, const bool bIgnoreRange)
 {
-	if (!IsInteractionEnabled() || !IsCandidateUsable(Target))
+	if (!IsInteractionEnabled() || !IsInDirectReach(Target, bIgnoreRange))
 	{
 		return false;
 	}
@@ -718,8 +1147,8 @@ bool UGKitInteractorComponent::ExecuteOrdinarySlotOnTarget(AActor* Target, const
 		return false;
 	}
 
-	const float Distance = FVector::Dist(GetInteractionOriginLocation(), Target->GetActorLocation());
-	if (Distance > Action.RequiredRange)
+	const float Distance = FVector::Dist(GetInteractionOriginLocation(), GetTargetInteractionLocation(Target));
+	if (!bIgnoreRange && Distance > Action.RequiredRange)
 	{
 		return false;
 	}
@@ -763,12 +1192,12 @@ bool UGKitInteractorComponent::ExecuteSlot(const EGKitInteractionSlot Slot)
 	}
 
 	AActor* Target = CurrentTarget.Get();
-	if (!Target || !IsCandidateUsable(Target))
+	if (!Target || !HasAvailableDirectAction(Target))
 	{
 		RefreshNow();
 		Target = CurrentTarget.Get();
 	}
-	return ExecuteOrdinarySlotOnTarget(Target, Slot);
+	return ExecuteTargetSlot(Target, Slot, TraceCandidate.Get() == Target && ActiveContext.Trace.bEnabled);
 }
 
 bool UGKitInteractorComponent::ExecuteRemoteSlot(const EGKitInteractionSlot Slot)
@@ -787,14 +1216,31 @@ bool UGKitInteractorComponent::ExecuteRemoteSlot(const EGKitInteractionSlot Slot
 	return ExecuteRemoteSlotOnTarget(Target, Slot);
 }
 
+bool UGKitInteractorComponent::ExecuteTargetSlot(AActor* Target, const EGKitInteractionSlot Slot, const bool bTraceSource)
+{
+	if (bTraceSource && !ActiveContext.Trace.bHandleOutOfProximityAsRemote)
+	{
+		return ExecuteOrdinarySlotOnTarget(Target, Slot, true);
+	}
+	if (IsInDirectReach(Target))
+	{
+		// Reach selects the lane. An unavailable Direct slot never falls through to Remote.
+		return ExecuteOrdinarySlotOnTarget(Target, Slot);
+	}
+	return (!bTraceSource || ActiveContext.Trace.bHandleOutOfProximityAsRemote)
+		? ExecuteRemoteSlotOnTarget(Target, Slot)
+		: false;
+}
+
 bool UGKitInteractorComponent::ExecuteCursorSlot(const EGKitInteractionSlot Slot)
 {
-	if (!IsInteractionEnabled() || !bPointerTargetingEnabled || !PointerController.IsValid())
+	if (!IsInteractionEnabled() || !ActiveContext.Trace.bEnabled
+		|| ActiveContext.Trace.Source != EGKitInteractionTraceSource::Cursor || !PointerController.IsValid())
 	{
 		return false;
 	}
 
-	AActor* PointerTarget = ResolvePointerActor();
+	AActor* PointerTarget = ResolveCursorActor();
 	if (!PointerTarget)
 	{
 		RefreshNow();
@@ -802,9 +1248,7 @@ bool UGKitInteractorComponent::ExecuteCursorSlot(const EGKitInteractionSlot Slot
 	}
 
 	// This lane stays bound to the sampled pointer Actor; no proximity/current-target fallback occurs.
-	return IsCandidateUsable(PointerTarget)
-		? ExecuteOrdinarySlotOnTarget(PointerTarget, Slot)
-		: ExecuteRemoteSlotOnTarget(PointerTarget, Slot);
+	return ExecuteTargetSlot(PointerTarget, Slot, true);
 }
 
 bool UGKitInteractorComponent::ExecutePrimary()
@@ -813,13 +1257,14 @@ bool UGKitInteractorComponent::ExecutePrimary()
 	{
 		return false;
 	}
-	if (!CurrentTarget.IsValid() || !IsCandidateUsable(CurrentTarget.Get()))
+	if (!CurrentTarget.IsValid() || !HasAvailableDirectAction(CurrentTarget.Get()))
 	{
 		RefreshNow();
 	}
 	return CurrentTarget.IsValid()
 		? ExecuteSlot(EGKitInteractionSlot::Primary)
-		: ExecuteRemoteSlot(EGKitInteractionSlot::Primary);
+		: ExecuteTargetSlot(TargetingCandidate.Get(), EGKitInteractionSlot::Primary,
+			TraceCandidate.Get() == TargetingCandidate.Get() && ActiveContext.Trace.bEnabled);
 }
 
 bool UGKitInteractorComponent::ExecuteSecondary()
@@ -828,13 +1273,14 @@ bool UGKitInteractorComponent::ExecuteSecondary()
 	{
 		return false;
 	}
-	if (!CurrentTarget.IsValid() || !IsCandidateUsable(CurrentTarget.Get()))
+	if (!CurrentTarget.IsValid() || !HasAvailableDirectAction(CurrentTarget.Get()))
 	{
 		RefreshNow();
 	}
 	return CurrentTarget.IsValid()
 		? ExecuteSlot(EGKitInteractionSlot::Secondary)
-		: ExecuteRemoteSlot(EGKitInteractionSlot::Secondary);
+		: ExecuteTargetSlot(TargetingCandidate.Get(), EGKitInteractionSlot::Secondary,
+			TraceCandidate.Get() == TargetingCandidate.Get() && ActiveContext.Trace.bEnabled);
 }
 
 bool UGKitInteractorComponent::ExecuteCursorPrimary()
@@ -870,7 +1316,7 @@ bool UGKitInteractorComponent::PressInputLane(const EGKitInteractionSlot Slot, c
 		RefreshNow();
 	}
 	AActor* InputTarget = Source == EGKitInteractionInputSource::Cursor
-		? ResolvePointerActor()
+		? ResolveCursorActor()
 		: (CurrentTarget.IsValid() ? CurrentTarget.Get() : TargetingCandidate.Get());
 	if (!IsValid(InputTarget))
 	{
@@ -886,13 +1332,11 @@ bool UGKitInteractorComponent::PressInputLane(const EGKitInteractionSlot Slot, c
 	ActiveInputMask |= LaneBit;
 	ActiveInputTargets[LaneIndex] = InputTarget;
 
-	const bool bSucceeded = Source == EGKitInteractionInputSource::Cursor
-		? (IsCandidateUsable(InputTarget)
-			? ExecuteOrdinarySlotOnTarget(InputTarget, Slot)
-			: ExecuteRemoteSlotOnTarget(InputTarget, Slot))
-		: (CurrentTarget.Get() == InputTarget
-			? ExecuteOrdinarySlotOnTarget(InputTarget, Slot)
-			: ExecuteRemoteSlotOnTarget(InputTarget, Slot));
+	const bool bSucceeded = ExecuteTargetSlot(
+		InputTarget,
+		Slot,
+		Source == EGKitInteractionInputSource::Cursor
+			|| (TraceCandidate.Get() == InputTarget && ActiveContext.Trace.bEnabled));
 
 	if (!bSucceeded)
 	{

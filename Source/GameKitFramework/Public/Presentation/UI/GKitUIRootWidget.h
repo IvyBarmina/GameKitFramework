@@ -52,6 +52,21 @@ public:
 	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Notifications", meta=(DisplayName="Enqueue Notification"))
 	void EnqueueNotification(const FGKitNotificationRequest& Request);
 
+	/** Native acceptance result for the GameInstance Presentation facade. */
+	bool TryEnqueueNotification(const FGKitNotificationRequest& Request);
+
+	/** Forwards a generic tutorial hint to the authored Root; the Root Blueprint owns its presentation. */
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Presentation")
+	void PresentTutorialHint(const FText& Hint);
+
+	/** Forwards a generic condition bark to the authored Root; the Root Blueprint owns its presentation. */
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Presentation")
+	void PresentConditionBark(const FText& Bark);
+
+	/** Updates the registered Interaction View immediately. Interactor updates remain its normal data source. */
+	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Interaction", meta=(DisplayName="Present Interaction View Data"))
+	bool PresentInteractionView(const FGKitInteractionPresentationData& Data);
+
 	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Screen Effects")
 	void RegisterCineShutters(UGKitCineShuttersWidget* InCineShutters);
 
@@ -79,6 +94,12 @@ public:
 	/** Root-specific behavior for Back when no Window or Modal is open. Implement this in the authored Root Blueprint. */
 	UFUNCTION(BlueprintImplementableEvent, Category="GKit|UI|Root|Navigation")
 	void OnBackRequestedWithNoActiveEntries();
+
+	UFUNCTION(BlueprintImplementableEvent, Category="GKit|UI|Root|Presentation")
+	void OnTutorialHintRequested(const FText& Hint);
+
+	UFUNCTION(BlueprintImplementableEvent, Category="GKit|UI|Root|Presentation")
+	void OnConditionBarkRequested(const FText& Bark);
 
 protected:
 	virtual void NativeDestruct() override;

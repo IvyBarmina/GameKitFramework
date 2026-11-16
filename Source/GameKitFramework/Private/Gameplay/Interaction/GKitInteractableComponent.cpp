@@ -51,8 +51,10 @@ void UGKitInteractableComponent::GetInteractionProfile_Implementation(AActor*, F
 {
 	OutProfile.DisplayName = DisplayName;
 	OutProfile.bFocus = bFocus;
+	OutProfile.bHint = bHint;
 	OutProfile.bRemote = bRemote;
 	OutProfile.Proximity = FMath::Max(0.0f, Proximity);
+	OutProfile.InteractionOrigin = InteractionOrigin;
 	OutProfile.bHidePrompts = bHidePrompts;
 }
 
@@ -149,4 +151,19 @@ void UGKitInteractableComponent::NotifyInteractionFocusChanged_Implementation(AA
 
 	// Focus can be disabled while already focused; the previous owner still receives its loss event.
 	OnFocusLost.Broadcast(Interactor);
+}
+
+void UGKitInteractableComponent::NotifyInteractionHintChanged_Implementation(AActor* Interactor, const bool bHinted)
+{
+	if (bHinted)
+	{
+		if (bHint)
+		{
+			OnHintGained.Broadcast(Interactor);
+		}
+		return;
+	}
+
+	// Hint can be disabled while active; the previous owner must still receive its loss event.
+	OnHintLost.Broadcast(Interactor);
 }

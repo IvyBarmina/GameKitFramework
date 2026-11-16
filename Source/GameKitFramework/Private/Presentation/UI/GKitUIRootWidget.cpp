@@ -132,7 +132,32 @@ void UGKitUIRootWidget::RegisterNotificationHost(UPanelWidget* InHost, TSubclass
 
 void UGKitUIRootWidget::EnqueueNotification(const FGKitNotificationRequest& Request)
 {
-	if (!bRootTearingDown) { PendingNotifications.Add(Request); PumpNotificationQueue(); }
+	TryEnqueueNotification(Request);
+}
+
+bool UGKitUIRootWidget::TryEnqueueNotification(const FGKitNotificationRequest& Request)
+{
+	if (bRootTearingDown) return false;
+	PendingNotifications.Add(Request);
+	PumpNotificationQueue();
+	return true;
+}
+
+void UGKitUIRootWidget::PresentTutorialHint(const FText& Hint)
+{
+	if (!bRootTearingDown) OnTutorialHintRequested(Hint);
+}
+
+void UGKitUIRootWidget::PresentConditionBark(const FText& Bark)
+{
+	if (!bRootTearingDown) OnConditionBarkRequested(Bark);
+}
+
+bool UGKitUIRootWidget::PresentInteractionView(const FGKitInteractionPresentationData& Data)
+{
+	if (bRootTearingDown || !InteractionView) return false;
+	InteractionView->SetInteractionViewData(Data);
+	return true;
 }
 
 void UGKitUIRootWidget::RegisterCineShutters(UGKitCineShuttersWidget* InCineShutters)

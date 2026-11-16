@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Engine/EngineTypes.h"
 #include "GameplayTagContainer.h"
 #include "GKitInteractionTypes.generated.h"
 
@@ -52,12 +53,20 @@ struct GAMEKITFRAMEWORK_API FGKitInteractionProfile
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Interaction")
 	bool bFocus = false;
 
+	/** Enables the independent proximity Hint lifecycle and OnHintGained/OnHintLost callbacks. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Interaction")
+	bool bHint = false;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Interaction")
 	bool bRemote = false;
 
 	/** Negative leaves ordinary range to each action; zero disables ordinary interaction. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Interaction", meta=(ClampMin="-1.0"))
 	float Proximity = -1.0f;
+
+	/** Optional target-side distance origin. Actor Location is used when unset or invalid. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Interaction")
+	FComponentReference InteractionOrigin;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Interaction")
 	bool bHidePrompts = false;
