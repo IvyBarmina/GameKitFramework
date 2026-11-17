@@ -46,6 +46,7 @@ public:
  UFUNCTION(BlueprintPure, Category="GKit|Application") bool IsLifecycleActive() const { return bActive; }
  UFUNCTION(BlueprintPure, Category="GKit|Application") FText GetApplicationError() const { return LastError; }
  UFUNCTION(BlueprintPure, Category="GKit|Application") FName GetCurrentDestination() const { return Destination; }
+ UFUNCTION(BlueprintPure, Category="GKit|Application") EGKitWorldRole GetCurrentWorldRole() const { return TargetRole; }
  /** Call from an ordinary GameMode/Blueprint to opt this world into GKit lifecycle. */
  UFUNCTION(BlueprintCallable, Category="GKit|Application", meta=(WorldContext="WorldContextObject"))
  bool RegisterWorldRole(UObject* WorldContextObject, EGKitWorldRole Role);

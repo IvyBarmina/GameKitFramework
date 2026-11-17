@@ -41,12 +41,20 @@ public:
 	UFUNCTION(BlueprintCallable, Category="GKit|Input|Modes")
 	void SetCinematicInputEnabled(bool bEnabled, bool bBlockGameplayInput = true);
 
+	/** Owner-scoped temporary camera policy. Releasing one owner never clears another system's block. */
+	void SetCameraInputBlocked(FGuid PolicyOwner, bool bBlocked);
+	void ClearCameraInputPolicy(FGuid PolicyOwner);
+
 	UFUNCTION(BlueprintPure, Category="GKit|Input")
 	bool IsGameplayInputAvailable() const { return bGameplayInputAvailable; }
 
 	/** False asks gameplay interaction components to cancel and release active Press/Hold actions. */
 	UFUNCTION(BlueprintPure, Category="GKit|Input")
 	bool IsWorldInteractionAvailable() const { return bWorldInteractionAvailable; }
+
+	/** Camera input can remain available in Loading while gameplay movement is disabled. */
+	UFUNCTION(BlueprintPure, Category="GKit|Input")
+	bool IsCameraInputAvailable() const { return bCameraInputAvailable; }
 
 	UFUNCTION(BlueprintPure, Category="GKit|Input")
 	UGKitInputProfile* GetActiveInputProfile() const { return ActiveInputProfile; }
@@ -89,7 +97,9 @@ private:
 	bool bInspectInputEnabled = false;
 	bool bCinematicInputEnabled = false;
 	bool bCinematicBlocksGameplayInput = true;
+	TSet<FGuid> CameraInputBlockOwners;
 	bool bGameplayInputAvailable = false;
+	bool bCameraInputAvailable = false;
 	bool bWorldInteractionAvailable = false;
 	bool bHasPublishedAvailability = false;
 	bool bCapturedControllerInputState = false;

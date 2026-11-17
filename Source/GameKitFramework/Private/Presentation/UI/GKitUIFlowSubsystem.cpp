@@ -619,6 +619,30 @@ void UGKitUIFlowSubsystem::SetPresentationInputSuppressed(const bool bSuppressed
 	RefreshEffectivePolicy();
 }
 
+void UGKitUIFlowSubsystem::SetTemporaryInputSuppressed(const FGuid PolicyOwner, const bool bSuppressed)
+{
+	if (!PolicyOwner.IsValid())
+	{
+		return;
+	}
+	const bool bChanged = bSuppressed
+		? !TemporaryInputSuppressionOwners.Contains(PolicyOwner)
+		: TemporaryInputSuppressionOwners.Contains(PolicyOwner);
+	if (!bChanged)
+	{
+		return;
+	}
+	if (bSuppressed)
+	{
+		TemporaryInputSuppressionOwners.Add(PolicyOwner);
+	}
+	else
+	{
+		TemporaryInputSuppressionOwners.Remove(PolicyOwner);
+	}
+	RefreshEffectivePolicy();
+}
+
 void UGKitUIFlowSubsystem::ApplyInputPolicy(const FGKitUIFlowPolicy& Policy, const bool bHasActiveFlowEntry)
 {
 	ULocalPlayer* LocalPlayer = GetLocalPlayer();
@@ -632,7 +656,7 @@ void UGKitUIFlowSubsystem::ApplyInputPolicy(const FGKitUIFlowPolicy& Policy, con
 		return;
 	}
 
-	if (bPresentationInputSuppressed)
+	if (bPresentationInputSuppressed || !TemporaryInputSuppressionOwners.IsEmpty())
 	{
 		FUIInputConfig InputConfig(ECommonInputMode::Game, EMouseCaptureMode::NoCapture, false);
 		InputConfig.bIgnoreMoveInput = true;

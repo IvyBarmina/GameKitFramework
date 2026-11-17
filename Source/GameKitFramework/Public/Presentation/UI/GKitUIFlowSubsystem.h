@@ -91,6 +91,8 @@ public:
 
 	/** Suppresses CommonUI routing while a temporary presentation owns local input. */
 	void SetPresentationInputSuppressed(bool bSuppressed);
+	/** Owner-scoped suppression used by temporary camera focus/cinematics. */
+	void SetTemporaryInputSuppressed(FGuid PolicyOwner, bool bSuppressed);
 
 	UPROPERTY(BlueprintAssignable, Category="GKit|UI|Flow|Policy")
 	FGKitWorldInteractionBlockingChangedSignature OnWorldInteractionBlockingChanged;
@@ -120,6 +122,7 @@ private:
 	bool bGameplayInputAvailable = true;
 	bool bApplicationInputAvailable = false;
 	bool bPresentationInputSuppressed = false;
+	TSet<FGuid> TemporaryInputSuppressionOwners;
 	bool bScreenRegistryLoadAttempted = false;
 
 	UCommonActivatableWidget* PushToStack(

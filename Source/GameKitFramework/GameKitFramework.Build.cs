@@ -20,7 +20,7 @@ public class GameKitFramework : ModuleRules
 			"InputCore"
 		});
 
-		PrivateDependencyModuleNames.Add("Projects");
+		PrivateDependencyModuleNames.AddRange(new[] { "Projects", "LevelSequence", "MovieScene" });
 
 		RuntimeDependencies.Add("$(PluginDir)/Content/Data/Configuration/*.ini", StagedFileType.UFS);
 	}

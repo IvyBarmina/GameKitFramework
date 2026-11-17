@@ -230,6 +230,7 @@ void UGKitInputRouterComponent::RefreshInputRouting()
 		RemoveLoadingConfirmBinding();
 		RemoveGameplayBackBinding();
 		SetAvailability(false, false);
+		bCameraInputAvailable = false;
 		return;
 	}
 
@@ -367,20 +368,27 @@ void UGKitInputRouterComponent::ReconcileMappingContexts(
 	{
 		RemoveManagedMappingContexts();
 		SetAvailability(false, false);
+		bCameraInputAvailable = false;
 		return;
 	}
 
 	const bool bInspectActive = bInspectInputEnabled && Phase == EGKitApplicationPhase::Gameplay;
 	const bool bCinematicBlocksGameplay = bCinematicInputEnabled && bCinematicBlocksGameplayInput;
+	const bool bCameraBlocksGameplay = !CameraInputBlockOwners.IsEmpty();
 	const bool bGameplayAvailable = Phase == EGKitApplicationPhase::Gameplay
 		&& Policy.InputMode != EGKitUIFlowInputMode::UIOnly
 		&& !bInspectActive
-		&& !bCinematicBlocksGameplay;
+		&& !bCinematicBlocksGameplay
+		&& !bCameraBlocksGameplay;
 	const bool bInteractionAvailable = Phase == EGKitApplicationPhase::Gameplay
 		&& !Policy.bBlocksWorldInteraction
 		&& Policy.InputMode != EGKitUIFlowInputMode::UIOnly
 		&& !bInspectActive
-		&& !bCinematicBlocksGameplay;
+		&& !bCinematicBlocksGameplay
+		&& !bCameraBlocksGameplay;
+	bCameraInputAvailable = !bCameraBlocksGameplay
+		&& !bCinematicBlocksGameplay
+		&& (bGameplayAvailable || (Phase == EGKitApplicationPhase::Loading && Policy.InputMode != EGKitUIFlowInputMode::UIOnly));
 
 	TMap<UInputMappingContext*, int32> DesiredContexts;
 	const auto AddDesiredContext = [&DesiredContexts](UInputMappingContext* Context, const int32 Priority, const TCHAR* ContextLabel)
@@ -640,4 +648,34 @@ void UGKitInputRouterComponent::SetCinematicInputEnabled(const bool bEnabled, co
 	bCinematicInputEnabled = bEnabled;
 	bCinematicBlocksGameplayInput = bEnabled && bBlockGameplayInput;
 	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::SetCameraInputBlocked(const FGuid PolicyOwner, const bool bBlocked)
+{
+	if (!PolicyOwner.IsValid())
+	{
+		return;
+	}
+	const bool bChanged = bBlocked ? !CameraInputBlockOwners.Contains(PolicyOwner) : CameraInputBlockOwners.Contains(PolicyOwner);
+	if (!bChanged)
+	{
+		return;
+	}
+	if (bBlocked)
+	{
+		CameraInputBlockOwners.Add(PolicyOwner);
+	}
+	else
+	{
+		CameraInputBlockOwners.Remove(PolicyOwner);
+	}
+	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::ClearCameraInputPolicy(const FGuid PolicyOwner)
+{
+	if (PolicyOwner.IsValid() && CameraInputBlockOwners.Remove(PolicyOwner) > 0)
+	{
+		RefreshInputRouting();
+	}
 }
