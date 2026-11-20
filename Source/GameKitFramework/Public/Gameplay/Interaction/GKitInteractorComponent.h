@@ -20,6 +20,8 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FGKitInteractionInputReleasedSigna
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitInteractionPresentationChangedSignature, FGKitInteractionPresentationData, PresentationData);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitInteractionHintActorSignature, AActor*, Actor);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitInteractionHintSetChangedSignature, const TArray<AActor*>&, NearbyCandidates);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FGKitInteractorTraceConfigurationChangedSignature);
+DECLARE_DELEGATE_RetVal_TwoParams(bool, FGKitInteractorViewpointProvider, FVector&, FRotator&);
 
 /** Reusable interaction capability for a Pawn, NPC, vehicle, or other composed Actor. */
 UCLASS(ClassGroup=(GKit), BlueprintType, meta=(BlueprintSpawnableComponent))
@@ -70,6 +72,10 @@ public:
 	UPROPERTY(BlueprintAssignable, Category="GKit|Interaction|Hint")
 	FGKitInteractionHintSetChangedSignature OnNearbyHintCandidatesChanged;
 
+	/** Lets optional adapters re-resolve after a profile or runtime trace context changes. */
+	UPROPERTY(BlueprintAssignable, Category="GKit|Interaction|Trace")
+	FGKitInteractorTraceConfigurationChangedSignature OnTraceConfigurationChanged;
+
 	UFUNCTION(BlueprintCallable, Category="GKit|Interaction|Profile")
 	void SetInteractorProfile(UGKitInteractorProfile* NewProfile);
 
@@ -82,6 +88,18 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category="GKit|Interaction|Trace")
 	void SetTraceSource(EGKitInteractionTraceSource Source, USceneComponent* SourceComponent);
+
+	/** Current runtime trace mode after profile resolution. */
+	UFUNCTION(BlueprintPure, Category="GKit|Interaction|Trace")
+	EGKitInteractionTraceSource GetTraceSource() const { return ActiveContext.Trace.Source; }
+	UFUNCTION(BlueprintPure, Category="GKit|Interaction|Trace")
+	USceneComponent* GetTraceSourceComponent() const;
+	void SetTraceSourceComponentOverride(USceneComponent* SourceComponent);
+	void ClearTraceSourceComponentOverride();
+
+	/** Optional adapter seam for using the final blended viewport POV when a world trace executes. */
+	void SetViewpointProvider(FGKitInteractorViewpointProvider Provider) { TraceViewpointProvider = MoveTemp(Provider); }
+	void ClearViewpointProvider() { TraceViewpointProvider.Unbind(); }
 
 	UFUNCTION(BlueprintCallable, Category="GKit|Interaction|Proximity Direct")
 	void SetProximityDirectEnabled(bool bEnabled);
@@ -192,6 +210,7 @@ private:
 	FTimerHandle RefreshTimer;
 	TWeakObjectPtr<APlayerController> PointerController;
 	TWeakObjectPtr<USceneComponent> TraceSourceComponentOverride;
+	FGKitInteractorViewpointProvider TraceViewpointProvider;
 	TWeakObjectPtr<UGKitInputRouterComponent> InputRouter;
 	TWeakObjectPtr<UEnhancedInputComponent> BoundInputComponent;
 	TWeakObjectPtr<UGKitInputProfile> BoundInputProfile;

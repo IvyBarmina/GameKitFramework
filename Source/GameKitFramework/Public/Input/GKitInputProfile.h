@@ -51,6 +51,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Movement")
 	TSoftObjectPtr<UInputAction> LookAction;
 
+	/** Optional camera zoom input; separate from InspectZoomAction because gameplay and inspection own different routes. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Camera")
+	TSoftObjectPtr<UInputAction> CameraZoomAction;
+
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Interaction")
 	TSoftObjectPtr<UInputAction> PrimaryAction;
 

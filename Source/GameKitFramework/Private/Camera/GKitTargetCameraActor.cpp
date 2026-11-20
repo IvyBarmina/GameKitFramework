@@ -9,27 +9,6 @@
 UGKitTargetCameraSpringArmComponent::UGKitTargetCameraSpringArmComponent(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
-	PrimaryComponentTick.bCanEverTick = false;
-	bUsePawnControlRotation = false;
-	bEnableCameraLag = true;
-	bEnableCameraRotationLag = true;
-	bUseCameraLagSubstepping = true;
-	TargetArmLength = 900.0f;
-}
-
-void UGKitTargetCameraSpringArmComponent::UpdateCameraArm(
-	const float DeltaTime,
-	const bool bSnap,
-	const float DesiredArmLength)
-{
-	TargetArmLength = bSnap
-		? DesiredArmLength
-		: FMath::FInterpTo(TargetArmLength, DesiredArmLength, FMath::Max(0.0f, DeltaTime), ZoomInterpolationSpeed);
-	UpdateDesiredArmLocation(
-		false,
-		!bSnap && bEnableCameraLag,
-		!bSnap && bEnableCameraRotationLag,
-		bSnap ? 0.0f : FMath::Max(0.0f, DeltaTime));
 }
 
 AGKitTargetCameraActor::AGKitTargetCameraActor(const FObjectInitializer& ObjectInitializer)
@@ -61,8 +40,17 @@ void AGKitTargetCameraActor::PostInitializeComponents()
 {
 	Super::PostInitializeComponents();
 	// The Boom and CameraComponent, and their attachment, are authored in each camera BP.
-	CameraBoom = FindComponentByClass<UGKitTargetCameraSpringArmComponent>();
-	AuthoredCameraComponent = FindComponentByClass<UCameraComponent>();
+	TArray<UGKitSpringArmComponent*> Booms;
+	TArray<UCameraComponent*> Cameras;
+	GetComponents(Booms);
+	GetComponents(Cameras);
+	CameraBoom = Booms.Num() == 1 ? Booms[0] : nullptr;
+	AuthoredCameraComponent = Cameras.Num() == 1 ? Cameras[0] : nullptr;
+	if (Booms.Num() > 1 || Cameras.Num() > 1)
+	{
+		UE_LOG(LogTemp, Error, TEXT("%s requires exactly one authored GKit Spring Arm and one camera component (found %d arm(s), %d camera(s))."),
+			*GetName(), Booms.Num(), Cameras.Num());
+	}
 	if (CameraBoom)
 	{
 		CameraBoom->PrimaryComponentTick.bCanEverTick = false;
@@ -77,10 +65,16 @@ void AGKitTargetCameraActor::PostInitializeComponents()
 	SetActorRotation(OrbitRotation);
 }
 
+void AGKitTargetCameraActor::PrepareCameraSource(float DeltaTime)
+{
+	// Derived rigs may update authored camera parameters here, before the manager advances the boom.
+}
+
 void AGKitTargetCameraActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	UnbindTarget();
 	TargetActor.Reset();
+	TargetPivotComponent.Reset();
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -90,6 +84,7 @@ void AGKitTargetCameraActor::SetTarget(AActor* NewTarget, const bool bSnap)
 	{
 		UnbindTarget();
 		TargetActor.Reset();
+		TargetPivotComponent.Reset();
 		bHasStaticPivot = false;
 		CurrentLookAheadOffset = FVector::ZeroVector;
 		LookAheadStopStartOffset = FVector::ZeroVector;
@@ -108,11 +103,19 @@ void AGKitTargetCameraActor::SetTarget(AActor* NewTarget, const bool bSnap)
 	}
 
 	UnbindTarget();
+	TargetPivotComponent.Reset();
 	CurrentLookAheadOffset = FVector::ZeroVector;
 	LookAheadStopStartOffset = FVector::ZeroVector;
 	LookAheadStopElapsed = 0.0f;
 	bReturningLookAheadToTarget = false;
 	TargetActor = NewTarget;
+	if (CameraBoom)
+	{
+		if (UGKitSpringArmComponent* GKitBoom = Cast<UGKitSpringArmComponent>(CameraBoom))
+		{
+			GKitBoom->SetCollisionIgnoredActor(NewTarget);
+		}
+	}
 	bHasStaticPivot = false;
 	NewTarget->OnEndPlay.AddDynamic(this, &AGKitTargetCameraActor::HandleTargetEndPlay);
 
@@ -126,6 +129,35 @@ void AGKitTargetCameraActor::SetTarget(AActor* NewTarget, const bool bSnap)
 	{
 		SnapToTarget();
 	}
+}
+
+bool AGKitTargetCameraActor::SetTargetPivotComponent(USceneComponent* PivotComponent)
+{
+	if (!PivotComponent)
+	{
+		TargetPivotComponent.Reset();
+		bSnapPending = true;
+		return true;
+	}
+
+	if (!IsValid(PivotComponent) || PivotComponent->GetWorld() != GetWorld()
+		|| PivotComponent->GetOwner() != TargetActor.Get())
+	{
+		return false;
+	}
+
+	TargetPivotComponent = PivotComponent;
+	bSnapPending = true;
+	return true;
+}
+
+FVector AGKitTargetCameraActor::GetTargetPivotLocation(const AActor* Target) const
+{
+	if (const USceneComponent* Pivot = TargetPivotComponent.Get(); IsValid(Pivot) && Pivot->GetOwner() == Target)
+	{
+		return Pivot->GetComponentLocation();
+	}
+	return IsValid(Target) ? Target->GetActorTransform().TransformPosition(TargetPivotOffset) : FVector::ZeroVector;
 }
 
 AActor* AGKitTargetCameraActor::GetTarget() const
@@ -162,7 +194,7 @@ void AGKitTargetCameraActor::SetTargetFromAuthoredCamera(AActor* NewTarget)
 	// Rebase around the new pivot without moving the current camera POV. This is runtime
 	// compensation only; the placed Blueprint's authored boom values remain its baseline.
 	const FQuat BoomWorldRotation = CameraBoom->GetComponentQuat();
-	const FVector WorldArmOrigin = NewTarget->GetActorLocation()
+	const FVector WorldArmOrigin = GetTargetPivotLocation(NewTarget)
 		+ OrbitRotation.RotateVector(CameraBoom->GetRelativeLocation())
 		+ CameraBoom->TargetOffset;
 	const FVector WorldArmEndWithoutSocket = WorldArmOrigin
@@ -181,6 +213,7 @@ void AGKitTargetCameraActor::SetOrbitPivotLocation(const FVector& WorldLocation)
 	}
 	UnbindTarget();
 	TargetActor.Reset();
+	TargetPivotComponent.Reset();
 	StaticPivotLocation = WorldLocation;
 	bHasStaticPivot = true;
 	CurrentLookAheadOffset = FVector::ZeroVector;
@@ -199,6 +232,36 @@ void AGKitTargetCameraActor::SetZoomDistance(const float ArmLength)
 	CameraBoom->TargetArmLength = DesiredArmLength;
 	CameraBoom->UpdateCameraArm(0.0f, true, DesiredArmLength);
 	bSnapPending = true;
+}
+
+void AGKitTargetCameraActor::SetDesiredArmLengthSmooth(const float ArmLength)
+{
+	if (!FMath::IsFinite(ArmLength) || !CameraBoom) return;
+	const float MinLength = FMath::Min(MinimumArmLength, MaximumArmLength);
+	const float MaxLength = FMath::Max(MinimumArmLength, MaximumArmLength);
+	DesiredArmLength = FMath::Clamp(ArmLength, MinLength, MaxLength);
+}
+
+void AGKitTargetCameraActor::SetCameraRotation(const FRotator& Rotation, const bool bSnap)
+{
+	if (Rotation.ContainsNaN()) return;
+	OrbitRotation = Rotation;
+	OrbitRotation.Pitch = FMath::Clamp(OrbitRotation.Pitch,
+		FMath::Min(MinimumPitch, MaximumPitch), FMath::Max(MinimumPitch, MaximumPitch));
+	OrbitRotation.Roll = 0.0f;
+	BaseYaw = OrbitRotation.Yaw;
+	YawOffset = 0.0f;
+	SetActorRotation(OrbitRotation);
+	bSnapPending = bSnap;
+	if (bSnap) SnapToTarget();
+}
+
+void AGKitTargetCameraActor::SetPitchLimits(const float Minimum, const float Maximum)
+{
+	MinimumPitch = FMath::Clamp(Minimum, -89.0f, 89.0f);
+	MaximumPitch = FMath::Clamp(Maximum, -89.0f, 89.0f);
+	OrbitRotation.Pitch = FMath::Clamp(OrbitRotation.Pitch,
+		FMath::Min(MinimumPitch, MaximumPitch), FMath::Max(MinimumPitch, MaximumPitch));
 }
 
 void AGKitTargetCameraActor::CopyRuntimeCameraSetupFrom(const AGKitTargetCameraActor* Source)
@@ -228,11 +291,16 @@ void AGKitTargetCameraActor::CopyRuntimeCameraSetupFrom(const AGKitTargetCameraA
 	CameraBoom->CameraLagMaxDistance = Source->CameraBoom->CameraLagMaxDistance;
 	CameraBoom->bEnableCameraRotationLag = Source->CameraBoom->bEnableCameraRotationLag;
 	CameraBoom->CameraRotationLagSpeed = Source->CameraBoom->CameraRotationLagSpeed;
-	if (UGKitTargetCameraSpringArmComponent* SourceBoom = Cast<UGKitTargetCameraSpringArmComponent>(Source->CameraBoom))
+	if (UGKitSpringArmComponent* SourceBoom = Cast<UGKitSpringArmComponent>(Source->CameraBoom))
 	{
-		if (UGKitTargetCameraSpringArmComponent* TargetBoom = Cast<UGKitTargetCameraSpringArmComponent>(CameraBoom))
+		if (UGKitSpringArmComponent* TargetBoom = Cast<UGKitSpringArmComponent>(CameraBoom))
 		{
 			TargetBoom->ZoomInterpolationSpeed = SourceBoom->ZoomInterpolationSpeed;
+			TargetBoom->bUseArmLengthOffsetRange = SourceBoom->bUseArmLengthOffsetRange;
+			TargetBoom->MinimumTargetOffset = SourceBoom->MinimumTargetOffset;
+			TargetBoom->MaximumTargetOffset = SourceBoom->MaximumTargetOffset;
+			TargetBoom->MinimumSocketOffset = SourceBoom->MinimumSocketOffset;
+			TargetBoom->MaximumSocketOffset = SourceBoom->MaximumSocketOffset;
 		}
 	}
 
@@ -252,6 +320,7 @@ void AGKitTargetCameraActor::SetOrbitPivotToCurrentLocation()
 {
 	UnbindTarget();
 	TargetActor.Reset();
+	TargetPivotComponent.Reset();
 	StaticPivotLocation = GetActorLocation();
 	bHasStaticPivot = true;
 	CurrentLookAheadOffset = FVector::ZeroVector;
@@ -404,7 +473,7 @@ void AGKitTargetCameraActor::UpdateCameraSource(const float DeltaTime)
 	}
 	// Keep the camera anchored to the actor. Only the optional velocity look-ahead is damped,
 	// so direction changes cannot make the base pivot trail far behind the followed Pawn.
-	const FVector TargetLocation = IsValid(Target) ? Target->GetActorLocation() : StaticPivotLocation;
+	const FVector TargetLocation = IsValid(Target) ? GetTargetPivotLocation(Target) : StaticPivotLocation;
 	const FVector PivotLocation = TargetLocation + CurrentLookAheadOffset;
 	#if !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
 	if (CameraBoom->bDrawDebugLagMarkers)
@@ -437,6 +506,11 @@ void AGKitTargetCameraActor::CalcCamera(const float DeltaTime, FMinimalViewInfo&
 
 void AGKitTargetCameraActor::UnbindTarget()
 {
+	if (UGKitSpringArmComponent* GKitBoom = Cast<UGKitSpringArmComponent>(CameraBoom))
+	{
+		GKitBoom->SetCollisionIgnoredActor(nullptr);
+	}
+
 	if (AActor* Target = TargetActor.Get())
 	{
 		Target->OnEndPlay.RemoveDynamic(this, &AGKitTargetCameraActor::HandleTargetEndPlay);
@@ -468,7 +542,182 @@ void AGKitTargetCameraActor::HandleTargetEndPlay(AActor* Actor, const EEndPlayRe
 	{
 		UnbindTarget();
 		TargetActor.Reset();
+		TargetPivotComponent.Reset();
 		bHasStaticPivot = false;
 	}
+}
+
+void AGKitThirdPersonCameraActor::SetAiming(const bool bNewAiming, const float BlendSpeed)
+{
+	SetThirdPersonStance(bNewAiming ? EGKitThirdPersonStance::Aiming : EGKitThirdPersonStance::Lowered, BlendSpeed);
+}
+
+AGKitThirdPersonCameraActor::AGKitThirdPersonCameraActor(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer)
+{
+	USceneComponent* SceneRoot = CreateDefaultSubobject<USceneComponent>(TEXT("SceneRoot"));
+	SetRootComponent(SceneRoot);
+
+	Lowered.ShoulderOffset = FVector::ZeroVector;
+	Armed.CameraDistance = 420.0f;
+	Armed.ShoulderOffset = FVector(0.0f, 60.0f, 10.0f);
+	Armed.FieldOfView = 90.0f;
+	Armed.CameraLagSpeed = 14.0f;
+	Armed.RotationLagSpeed = 12.0f;
+	Aiming.CameraDistance = 220.0f;
+	Aiming.ShoulderOffset = FVector(0.0f, 45.0f, 5.0f);
+	Aiming.FieldOfView = 75.0f;
+	Aiming.CameraLagSpeed = 18.0f;
+	Aiming.RotationLagSpeed = 18.0f;
+}
+
+const FGKitThirdPersonCameraProfile& AGKitThirdPersonCameraActor::GetProfileForStance(const EGKitThirdPersonStance Stance) const
+{
+	switch (Stance)
+	{
+	case EGKitThirdPersonStance::Armed: return Armed;
+	case EGKitThirdPersonStance::Aiming: return Aiming;
+	case EGKitThirdPersonStance::Lowered:
+	default: return Lowered;
+	}
+}
+
+void AGKitThirdPersonCameraActor::SetThirdPersonStance(const EGKitThirdPersonStance NewStance, const float BlendSpeed)
+{
+	if (CurrentStance == NewStance)
+	{
+		if (BlendSpeed >= 0.0f) StanceBlendSpeed = BlendSpeed;
+		return;
+	}
+
+	if (!bStanceProfileInitialized)
+	{
+		CurrentProfile = Lowered;
+		bStanceProfileInitialized = true;
+	}
+	TransitionStartProfile = CurrentProfile;
+	TargetProfile = GetProfileForStance(NewStance);
+	CurrentStance = NewStance;
+	StanceBlendAlpha = 0.0f;
+	if (BlendSpeed >= 0.0f) StanceBlendSpeed = BlendSpeed;
+	if (StanceBlendSpeed <= 0.0f)
+	{
+		StanceBlendAlpha = 1.0f;
+		CurrentProfile = TargetProfile;
+	}
+}
+
+void AGKitThirdPersonCameraActor::SetShoulderSide(const EGKitCameraShoulderSide Side, const float BlendSpeed)
+{
+	TargetShoulderSide = Side == EGKitCameraShoulderSide::Right ? 1.0f : -1.0f;
+	StanceBlendSpeed = FMath::Max(0.0f, BlendSpeed);
+}
+
+void AGKitThirdPersonCameraActor::SnapToCurrentTarget()
+{
+	TransitionStartProfile = GetProfileForStance(CurrentStance);
+	TargetProfile = TransitionStartProfile;
+	CurrentProfile = TargetProfile;
+	StanceBlendAlpha = 1.0f;
+	ShoulderSideBlend = TargetShoulderSide;
+	ApplyCurrentStanceProfile();
+	Super::SnapToTarget();
+}
+
+void AGKitThirdPersonCameraActor::AddOrbitInput(const FVector2D Input)
+{
+	if (!Input.ContainsNaN() && GetWorld())
+	{
+		const float DeltaSeconds = FMath::Max(0.0f, GetWorld()->GetDeltaSeconds());
+		ApplyLookRotationDelta(-Input.X * 180.0f * DeltaSeconds, -Input.Y * 120.0f * DeltaSeconds);
+	}
+}
+
+void AGKitThirdPersonCameraActor::ApplyLookRotationDelta(const float YawDelta, const float PitchDelta)
+{
+	if (!FMath::IsFinite(YawDelta) || !FMath::IsFinite(PitchDelta)) return;
+	FRotator Rotation = GetCameraRotation();
+	Rotation.Yaw += YawDelta;
+	Rotation.Pitch += PitchDelta;
+	SetCameraRotation(Rotation, false);
+}
+
+void AGKitThirdPersonCameraActor::AddZoomInput(const float Input)
+{
+	if (!FMath::IsFinite(Input) || FMath::IsNearlyZero(Input)) return;
+	ZoomOffset = FMath::Clamp(ZoomOffset - Input * 120.0f, -250.0f, 1200.0f);
+}
+
+void AGKitThirdPersonCameraActor::ApplyCurrentStanceProfile()
+{
+	const float Distance = FMath::Max(50.0f, CurrentProfile.CameraDistance + ZoomOffset);
+	FVector Shoulder = CurrentProfile.ShoulderOffset;
+	Shoulder.Y *= ShoulderSideBlend;
+
+	if (USpringArmComponent* Boom = GetCameraBoom())
+	{
+		Boom->SocketOffset = Shoulder;
+		Boom->bEnableCameraLag = CurrentProfile.CameraLagSpeed > 0.0f;
+		Boom->CameraLagSpeed = CurrentProfile.CameraLagSpeed;
+		Boom->bEnableCameraRotationLag = CurrentProfile.RotationLagSpeed > 0.0f;
+		Boom->CameraRotationLagSpeed = CurrentProfile.RotationLagSpeed;
+		SetDesiredArmLengthSmooth(Distance);
+	}
+	if (UCameraComponent* Camera = GetAuthoredCameraComponent())
+	{
+		Camera->FieldOfView = FMath::Clamp(CurrentProfile.FieldOfView, 1.0f, 179.0f);
+	}
+}
+
+void AGKitThirdPersonCameraActor::PrepareCameraSource(const float DeltaTime)
+{
+	if (!bStanceProfileInitialized)
+	{
+		TransitionStartProfile = Lowered;
+		TargetProfile = Lowered;
+		CurrentProfile = Lowered;
+		CurrentStance = EGKitThirdPersonStance::Lowered;
+		StanceBlendAlpha = 1.0f;
+		bStanceProfileInitialized = true;
+	}
+
+	StanceBlendAlpha = StanceBlendSpeed > 0.0f
+		? FMath::FInterpTo(StanceBlendAlpha, 1.0f, FMath::Max(0.0f, DeltaTime), StanceBlendSpeed)
+		: 1.0f;
+	CurrentProfile.CameraDistance = FMath::Lerp(TransitionStartProfile.CameraDistance, TargetProfile.CameraDistance, StanceBlendAlpha);
+	CurrentProfile.ShoulderOffset = FMath::Lerp(TransitionStartProfile.ShoulderOffset, TargetProfile.ShoulderOffset, StanceBlendAlpha);
+	CurrentProfile.FieldOfView = FMath::Lerp(TransitionStartProfile.FieldOfView, TargetProfile.FieldOfView, StanceBlendAlpha);
+	CurrentProfile.CameraLagSpeed = FMath::Lerp(TransitionStartProfile.CameraLagSpeed, TargetProfile.CameraLagSpeed, StanceBlendAlpha);
+	CurrentProfile.RotationLagSpeed = FMath::Lerp(TransitionStartProfile.RotationLagSpeed, TargetProfile.RotationLagSpeed, StanceBlendAlpha);
+	ShoulderSideBlend = StanceBlendSpeed > 0.0f
+		? FMath::FInterpTo(ShoulderSideBlend, TargetShoulderSide, FMath::Max(0.0f, DeltaTime), StanceBlendSpeed)
+		: TargetShoulderSide;
+	ApplyCurrentStanceProfile();
+}
+
+void AGKitThirdPersonCameraActor::CalcCamera(const float DeltaTime, FMinimalViewInfo& OutResult)
+{
+	Super::CalcCamera(DeltaTime, OutResult);
+}
+
+void AGKitThirdPersonCameraActor::PostInitializeComponents()
+{
+	Super::PostInitializeComponents();
+	SetPitchLimits(ThirdPersonMinimumPitch, ThirdPersonMaximumPitch);
+	ZoomOffset = 0.0f;
+	CurrentStance = EGKitThirdPersonStance::Lowered;
+	TransitionStartProfile = Lowered;
+	TargetProfile = Lowered;
+	CurrentProfile = Lowered;
+	StanceBlendAlpha = 1.0f;
+	ShoulderSideBlend = TargetShoulderSide;
+	bStanceProfileInitialized = true;
+	if (!GetCameraBoom() || !GetAuthoredCameraComponent())
+	{
+		UE_LOG(LogTemp, Error, TEXT("%s requires one Blueprint-authored UGKitSpringArmComponent and one UCameraComponent."), *GetName());
+		return;
+	}
+	SetZoomDistance(FMath::Max(50.0f, Lowered.CameraDistance));
+	ApplyCurrentStanceProfile();
 }
 

@@ -24,7 +24,9 @@ public class GameKitFrameworkEditor : ModuleRules
 			"ToolMenus",
 			"Settings",
 			"Projects",
-			"GameplayTags"
+			"GameplayTags",
+			"PropertyEditor",
+			"InputCore"
 		});
 
 		if (IsMCPEnabledForTarget(Target))

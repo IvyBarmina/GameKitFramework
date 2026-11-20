@@ -77,6 +77,7 @@ void UGKitInteractorComponent::BeginPlay()
 		: Context;
 	UpdateRefreshTimer();
 	RefreshNow();
+	OnTraceConfigurationChanged.Broadcast();
 }
 
 void UGKitInteractorComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -91,6 +92,7 @@ void UGKitInteractorComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	}
 	RemoveInputBindings();
 	InputRouter.Reset();
+	TraceViewpointProvider.Unbind();
 	CancelActiveInputs();
 	ClearInteractionState();
 	Super::EndPlay(EndPlayReason);
@@ -104,6 +106,12 @@ bool UGKitInteractorComponent::IsInteractionEnabled() const
 FVector UGKitInteractorComponent::GetInteractionOriginLocation() const
 {
 	return ResolveConfiguredOrigin(GetOwner(), ActiveContext.ProximityDirect.InteractionOrigin);
+}
+
+USceneComponent* UGKitInteractorComponent::GetTraceSourceComponent() const
+{
+	if (USceneComponent* Override = TraceSourceComponentOverride.Get()) return Override;
+	return ResolveConfiguredComponent(GetOwner(), ActiveContext.Trace.SourceComponent);
 }
 
 void UGKitInteractorComponent::SetInteractorProfile(UGKitInteractorProfile* NewProfile)
@@ -129,6 +137,7 @@ void UGKitInteractorComponent::ApplyInteractorContext(const FGKitInteractorConte
 		ClearHintCandidates();
 	}
 	RefreshNow();
+	OnTraceConfigurationChanged.Broadcast();
 }
 
 void UGKitInteractorComponent::SetTraceEnabled(const bool bEnabled)
@@ -148,6 +157,23 @@ void UGKitInteractorComponent::SetTraceSource(const EGKitInteractionTraceSource 
 	}
 	ActiveContext.Trace.Source = Source;
 	TraceSourceComponentOverride = SourceComponent;
+	RefreshNow();
+	OnTraceConfigurationChanged.Broadcast();
+}
+
+void UGKitInteractorComponent::SetTraceSourceComponentOverride(USceneComponent* SourceComponent)
+{
+	if (ActiveContext.Trace.Source != EGKitInteractionTraceSource::SceneComponent) return;
+	if (IsValid(SourceComponent) && SourceComponent->GetWorld() != GetWorld()) return;
+	if (TraceSourceComponentOverride.Get() == SourceComponent) return;
+	TraceSourceComponentOverride = IsValid(SourceComponent) ? SourceComponent : nullptr;
+	RefreshNow();
+}
+
+void UGKitInteractorComponent::ClearTraceSourceComponentOverride()
+{
+	if (!TraceSourceComponentOverride.IsValid()) return;
+	TraceSourceComponentOverride.Reset();
 	RefreshNow();
 }
 
@@ -429,10 +455,19 @@ bool UGKitInteractorComponent::IsTraceSourceAvailable() const
 		const APlayerController* Controller = PointerController.Get();
 		return Controller && Controller->IsLocalController();
 	}
+	if (TraceViewpointProvider.IsBound())
+	{
+		FVector Location;
+		FRotator Rotation;
+		if (TraceViewpointProvider.Execute(Location, Rotation)
+			&& !Location.ContainsNaN() && !Rotation.ContainsNaN())
+		{
+			return true;
+		}
+	}
 
 	AActor* Owner = GetOwner();
-	USceneComponent* SourceComponent = TraceSourceComponentOverride.Get();
-	if (!SourceComponent) SourceComponent = ResolveConfiguredComponent(Owner, ActiveContext.Trace.SourceComponent);
+	USceneComponent* SourceComponent = GetTraceSourceComponent();
 	const UWorld* World = GetWorld();
 	return World && IsValid(SourceComponent) && SourceComponent->GetWorld() == World;
 }
@@ -474,19 +509,34 @@ AActor* UGKitInteractorComponent::ResolveCursorActor() const
 AActor* UGKitInteractorComponent::ResolveComponentTraceActor() const
 {
 	AActor* Owner = GetOwner();
-	USceneComponent* SourceComponent = TraceSourceComponentOverride.Get();
-	if (!SourceComponent) SourceComponent = ResolveConfiguredComponent(Owner, ActiveContext.Trace.SourceComponent);
 	UWorld* World = GetWorld();
-	if (!World || !Owner || !IsValid(SourceComponent) || SourceComponent->GetWorld() != World)
+	if (!World || !Owner)
 	{
 		return nullptr;
 	}
 
-	const FVector Start = SourceComponent->GetComponentLocation();
-	const FVector End = Start + SourceComponent->GetForwardVector() * ActiveContext.Trace.Distance;
+	FVector Start = FVector::ZeroVector;
+	FVector Direction = FVector::ZeroVector;
+	USceneComponent* SourceComponent = GetTraceSourceComponent();
+	bool bHasViewpoint = false;
+	if (TraceViewpointProvider.IsBound())
+	{
+		FRotator ViewRotation;
+		bHasViewpoint = TraceViewpointProvider.Execute(Start, ViewRotation)
+			&& !Start.ContainsNaN() && !ViewRotation.ContainsNaN();
+		if (bHasViewpoint) Direction = ViewRotation.Vector();
+	}
+	if (!bHasViewpoint)
+	{
+		if (!IsValid(SourceComponent) || SourceComponent->GetWorld() != World) return nullptr;
+		Start = SourceComponent->GetComponentLocation();
+		Direction = SourceComponent->GetForwardVector();
+	}
+	if (Start.ContainsNaN() || Direction.ContainsNaN()) return nullptr;
+	const FVector End = Start + Direction * ActiveContext.Trace.Distance;
 	FHitResult Hit;
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(GKitInteractionTrace), false, Owner);
-	if (AActor* SourceOwner = SourceComponent->GetOwner(); SourceOwner && SourceOwner != Owner)
+	if (AActor* SourceOwner = SourceComponent ? SourceComponent->GetOwner() : nullptr; SourceOwner && SourceOwner != Owner)
 	{
 		QueryParams.AddIgnoredActor(SourceOwner);
 	}
