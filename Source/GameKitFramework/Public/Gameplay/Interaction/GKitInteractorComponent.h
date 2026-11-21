@@ -97,7 +97,7 @@ public:
 	void SetTraceSourceComponentOverride(USceneComponent* SourceComponent);
 	void ClearTraceSourceComponentOverride();
 
-	/** Optional adapter seam for using the final blended viewport POV when a world trace executes. */
+	/** Legacy adapter seam for SceneComponent traces. Explicit PlayerView always uses its owning local PlayerController. */
 	void SetViewpointProvider(FGKitInteractorViewpointProvider Provider) { TraceViewpointProvider = MoveTemp(Provider); }
 	void ClearViewpointProvider() { TraceViewpointProvider.Unbind(); }
 
@@ -272,7 +272,13 @@ private:
 	bool IsTraceSourceAvailable() const;
 	AActor* ResolveTraceActor() const;
 	AActor* ResolveCursorActor() const;
+	AActor* ResolvePlayerViewActor() const;
 	AActor* ResolveComponentTraceActor() const;
+	AActor* ResolveWorldTraceActor(const FVector& Start, const FVector& Direction,
+		USceneComponent* SourceComponent, AActor* AdditionalIgnoredActor = nullptr) const;
+	void DrawDebugTrace(const FVector& Start, const FVector& End, const FHitResult* Hit) const;
+	bool GetPlayerViewpoint(FVector& OutLocation, FRotator& OutRotation,
+		APlayerController*& OutController) const;
 	AActor* ResolveProximityActor() const;
 	bool HasAvailableDirectAction(AActor* Candidate, bool bIgnoreRange = false) const;
 	bool IsInDirectReach(AActor* Candidate, bool bIgnoreRange = false) const;

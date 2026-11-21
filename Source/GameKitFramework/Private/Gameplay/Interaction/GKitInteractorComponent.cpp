@@ -1,6 +1,7 @@
 #include "Gameplay/Interaction/GKitInteractorComponent.h"
 
 #include "Components/SceneComponent.h"
+#include "DrawDebugHelpers.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -63,6 +64,16 @@ FVector ResolveConfiguredOrigin(AActor* Owner, const FComponentReference& Compon
 		return Component->GetComponentLocation();
 	}
 	return Owner->GetActorLocation();
+}
+
+bool IsFiniteVector(const FVector& Value)
+{
+	return FMath::IsFinite(Value.X) && FMath::IsFinite(Value.Y) && FMath::IsFinite(Value.Z);
+}
+
+bool IsFiniteRotator(const FRotator& Value)
+{
+	return FMath::IsFinite(Value.Pitch) && FMath::IsFinite(Value.Yaw) && FMath::IsFinite(Value.Roll);
 }
 }
 
@@ -513,26 +524,40 @@ void UGKitInteractorComponent::UpdateTraceTargetingCandidate()
 
 bool UGKitInteractorComponent::IsTraceSourceAvailable() const
 {
-	if (ActiveContext.Trace.Source == EGKitInteractionTraceSource::Cursor)
+	switch (ActiveContext.Trace.Source)
 	{
-		const APlayerController* Controller = PointerController.Get();
-		return Controller && Controller->IsLocalController();
-	}
-	if (TraceViewpointProvider.IsBound())
-	{
-		FVector Location;
-		FRotator Rotation;
-		if (TraceViewpointProvider.Execute(Location, Rotation)
-			&& !Location.ContainsNaN() && !Rotation.ContainsNaN())
+	case EGKitInteractionTraceSource::Cursor:
 		{
-			return true;
+			const APlayerController* Controller = PointerController.Get();
+			return Controller && Controller->IsLocalController();
 		}
-	}
+	case EGKitInteractionTraceSource::PlayerView:
+		{
+			FVector Location;
+			FRotator Rotation;
+			APlayerController* Controller = nullptr;
+			return GetPlayerViewpoint(Location, Rotation, Controller);
+		}
+	case EGKitInteractionTraceSource::SceneComponent:
+		{
+			if (TraceViewpointProvider.IsBound())
+			{
+				FVector Location;
+				FRotator Rotation;
+				if (TraceViewpointProvider.Execute(Location, Rotation)
+					&& !Location.ContainsNaN() && !Rotation.ContainsNaN())
+				{
+					return true;
+				}
+			}
 
-	AActor* Owner = GetOwner();
-	USceneComponent* SourceComponent = GetTraceSourceComponent();
-	const UWorld* World = GetWorld();
-	return World && IsValid(SourceComponent) && SourceComponent->GetWorld() == World;
+			USceneComponent* SourceComponent = GetTraceSourceComponent();
+			const UWorld* World = GetWorld();
+			return World && IsValid(SourceComponent) && SourceComponent->GetWorld() == World;
+		}
+	default:
+		return false;
+	}
 }
 
 AActor* UGKitInteractorComponent::ResolveTraceActor() const
@@ -541,9 +566,18 @@ AActor* UGKitInteractorComponent::ResolveTraceActor() const
 	{
 		return nullptr;
 	}
-	return ActiveContext.Trace.Source == EGKitInteractionTraceSource::Cursor
-		? ResolveCursorActor()
-		: ResolveComponentTraceActor();
+	switch (ActiveContext.Trace.Source)
+	{
+	case EGKitInteractionTraceSource::Cursor:
+		return ResolveCursorActor();
+	case EGKitInteractionTraceSource::SceneComponent:
+		return ResolveComponentTraceActor();
+	case EGKitInteractionTraceSource::PlayerView:
+		// This authored source owns its viewpoint. Ignore any legacy TraceSync provider/component override.
+		return ResolvePlayerViewActor();
+	default:
+		return nullptr;
+	}
 }
 
 AActor* UGKitInteractorComponent::ResolveCursorActor() const
@@ -553,7 +587,12 @@ AActor* UGKitInteractorComponent::ResolveCursorActor() const
 		|| !PC || !PC->IsLocalController()) return nullptr;
 
 	FHitResult Hit;
-	if (!PC->GetHitResultUnderCursor(ActiveContext.Trace.CollisionChannel, false, Hit))
+	const bool bHit = PC->GetHitResultUnderCursor(ActiveContext.Trace.CollisionChannel, false, Hit);
+	if (ActiveContext.Trace.bDebugDrawTrace)
+	{
+		DrawDebugTrace(Hit.TraceStart, Hit.TraceEnd, bHit ? &Hit : nullptr);
+	}
+	if (!bHit)
 	{
 		return nullptr;
 	}
@@ -595,20 +634,95 @@ AActor* UGKitInteractorComponent::ResolveComponentTraceActor() const
 		Start = SourceComponent->GetComponentLocation();
 		Direction = SourceComponent->GetForwardVector();
 	}
-	if (Start.ContainsNaN() || Direction.ContainsNaN()) return nullptr;
+	return ResolveWorldTraceActor(Start, Direction, SourceComponent);
+}
+
+AActor* UGKitInteractorComponent::ResolvePlayerViewActor() const
+{
+	FVector Start;
+	FRotator ViewRotation;
+	APlayerController* Controller = nullptr;
+	if (!GetPlayerViewpoint(Start, ViewRotation, Controller)) return nullptr;
+	return ResolveWorldTraceActor(Start, ViewRotation.Vector(), nullptr, Controller->GetViewTarget());
+}
+
+bool UGKitInteractorComponent::GetPlayerViewpoint(FVector& OutLocation, FRotator& OutRotation,
+	APlayerController*& OutController) const
+{
+	OutLocation = FVector::ZeroVector;
+	OutRotation = FRotator::ZeroRotator;
+	OutController = nullptr;
+
+	const APawn* OwnerPawn = Cast<APawn>(GetOwner());
+	APlayerController* Controller = IsValid(OwnerPawn)
+		? Cast<APlayerController>(OwnerPawn->GetController())
+		: nullptr;
+	if (!IsValid(Controller) || !Controller->IsLocalController()
+		|| Controller->GetPawn() != OwnerPawn || Controller->GetWorld() != GetWorld())
+	{
+		return false;
+	}
+
+	Controller->GetPlayerViewPoint(OutLocation, OutRotation);
+	if (!IsFiniteVector(OutLocation) || !IsFiniteRotator(OutRotation))
+	{
+		OutLocation = FVector::ZeroVector;
+		OutRotation = FRotator::ZeroRotator;
+		return false;
+	}
+
+	OutController = Controller;
+	return true;
+}
+
+AActor* UGKitInteractorComponent::ResolveWorldTraceActor(const FVector& Start, const FVector& Direction,
+	USceneComponent* SourceComponent, AActor* AdditionalIgnoredActor) const
+{
+	AActor* Owner = GetOwner();
+	UWorld* World = GetWorld();
+	if (!World || !IsValid(Owner) || !IsFiniteVector(Start) || !IsFiniteVector(Direction)) return nullptr;
 	const FVector End = Start + Direction * ActiveContext.Trace.Distance;
+	if (!IsFiniteVector(End)) return nullptr;
+
 	FHitResult Hit;
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(GKitInteractionTrace), false, Owner);
 	if (AActor* SourceOwner = SourceComponent ? SourceComponent->GetOwner() : nullptr; SourceOwner && SourceOwner != Owner)
 	{
 		QueryParams.AddIgnoredActor(SourceOwner);
 	}
-	if (!World->LineTraceSingleByChannel(Hit, Start, End, ActiveContext.Trace.CollisionChannel, QueryParams))
+	if (IsValid(AdditionalIgnoredActor) && AdditionalIgnoredActor != Owner
+		&& (!SourceComponent || AdditionalIgnoredActor != SourceComponent->GetOwner()))
+	{
+		QueryParams.AddIgnoredActor(AdditionalIgnoredActor);
+	}
+	const bool bHit = World->LineTraceSingleByChannel(Hit, Start, End, ActiveContext.Trace.CollisionChannel, QueryParams);
+	if (ActiveContext.Trace.bDebugDrawTrace)
+	{
+		DrawDebugTrace(Start, End, bHit ? &Hit : nullptr);
+	}
+	if (!bHit)
 	{
 		return nullptr;
 	}
 	AActor* HitActor = Hit.GetActor();
 	return IsValid(HitActor) ? HitActor : nullptr;
+}
+
+void UGKitInteractorComponent::DrawDebugTrace(const FVector& Start, const FVector& End, const FHitResult* Hit) const
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsFiniteVector(Start) || !IsFiniteVector(End) || Start.Equals(End, KINDA_SMALL_NUMBER))
+	{
+		return;
+	}
+
+	const float Duration = FMath::Max(0.1f, ActiveContext.RefreshInterval * 1.5f);
+	const FColor TraceColor = Hit ? FColor::Green : FColor::Red;
+	DrawDebugLine(World, Start, End, TraceColor, false, Duration, 0, 1.0f);
+	if (Hit && Hit->bBlockingHit && IsFiniteVector(Hit->ImpactPoint))
+	{
+		DrawDebugPoint(World, Hit->ImpactPoint, 8.0f, FColor::Yellow, false, Duration);
+	}
 }
 
 UObject* UGKitInteractorComponent::ResolveInteractableProvider(AActor* Candidate)

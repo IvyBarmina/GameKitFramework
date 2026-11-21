@@ -9,7 +9,8 @@ UENUM(BlueprintType)
 enum class EGKitInteractionTraceSource : uint8
 {
 	Cursor,
-	SceneComponent
+	SceneComponent,
+	PlayerView UMETA(DisplayName="Player View", ToolTip="Trace from the owning Pawn's local PlayerController viewpoint, including camera blends.")
 };
 
 USTRUCT(BlueprintType)
@@ -32,6 +33,10 @@ struct GAMEKITFRAMEWORK_API FGKitInteractionTraceLayer
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Trace", meta=(EditCondition="bEnabled"))
 	TEnumAsByte<ECollisionChannel> CollisionChannel = ECC_Visibility;
+
+	/** Draw each attempted trace in the world. Hits are green; misses are red. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Trace", meta=(DisplayName="Debug Draw Trace", ToolTip="Draws the trace ray in the world while this layer is active. Green indicates a hit; red indicates a miss.", EditCondition="bEnabled"))
+	bool bDebugDrawTrace = false;
 
 	/** When true, an out-of-range trace target uses Remote actions. When false, Trace uses Direct actions without distance checks. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Trace", meta=(EditCondition="bEnabled"))
