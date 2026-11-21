@@ -2,11 +2,13 @@
 
 #include "CoreMinimal.h"
 #include "Camera/PlayerCameraManager.h"
+#include "Containers/Ticker.h"
 #include "Camera/GKitCameraTypes.h"
 #include "Camera/GKitCameraConfiguration.h"
 #include "GKitCameraDirector.generated.h"
 
 class ALevelSequenceActor;
+class APawn;
 class UCameraComponent;
 class UEnhancedInputComponent;
 class UInputAction;
@@ -33,6 +35,7 @@ struct FGKitSpawnedContextRigCacheEntry
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitDirectorCameraComponentChanged, UCameraComponent*, CameraComponent);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FGKitActiveCameraSourceChanged, AActor*, Source, UCameraComponent*, Camera, UGKitCameraContextDefinition*, Context);
+DECLARE_MULTICAST_DELEGATE_OneParam(FGKitCameraPossessionResolved, APawn*);
 
 USTRUCT()
 struct FGKitCameraRequestRecord
@@ -180,6 +183,8 @@ public:
 
 	UPROPERTY(BlueprintAssignable, Category="GKit|Camera")
 	FGKitActiveCameraSourceChanged OnActiveCameraSourceChanged;
+	/** Native notification after a pending Possession transition is confirmed; same-Pawn restarts do not broadcast. */
+	FGKitCameraPossessionResolved OnCameraPossessionResolved;
 
 	UFUNCTION(BlueprintCallable, Category="GKit|Camera")
 	bool SnapCameraToTarget(const FViewTargetTransitionParams& Transition);
@@ -285,6 +290,7 @@ private:
 	bool bLogNextLookInput = false;
 	bool bLogNextZoomInput = false;
 	bool bPossessionReconcilePending = false;
+	FTSTicker::FDelegateHandle PendingPossessionTickerHandle;
 	EGKitCameraControlPolicy CameraControlPolicy = EGKitCameraControlPolicy::FreeLook;
 	EGKitCameraMode CameraViewMode = EGKitCameraMode::None;
 	int64 CameraRequestRevision = 0;
@@ -322,6 +328,9 @@ private:
 	TWeakObjectPtr<APawn> CameraSyncPawn;
 	TWeakObjectPtr<APawn> RestartObservedPawn;
 	TWeakObjectPtr<APawn> PendingReleasedPawn;
+	TWeakObjectPtr<AActor> PendingCameraSource;
+	TWeakObjectPtr<APlayerController> PendingPossessionController;
+	bool bPendingCameraSourceTrackedPawn = false;
 	TWeakObjectPtr<AActor> LastBroadcastSource;
 	TWeakObjectPtr<UCameraComponent> LastBroadcastCamera;
 	TWeakObjectPtr<UGKitCameraContextDefinition> LastBroadcastContext;
@@ -356,8 +365,13 @@ private:
 	const FGKitPawnCameraContextOverride* FindPawnContextOverride(UGKitCameraContextDefinition* Context, bool& bOutAmbiguous) const;
 	void SyncCameraSync(APawn* Pawn);
 	void BindPossessedPawnRestart(APawn* Pawn);
-	void ReconcilePendingPossessionChange();
-	void HandleConfirmedPossessionLoss(APawn* ReleasedPawn);
+	void SchedulePendingPossessionReconciliation();
+	void ClearPendingPossessionReconciliation();
+	void ReconcilePendingPossessionChange(bool bControllerTearingDown = false, APawn* DestroyedPawn = nullptr);
+	void HandleConfirmedPossessionLoss(APawn* ReleasedPawn, AActor* PendingSource,
+		bool bPendingSourceTrackedPawn, bool bControllerTearingDown, bool bReleasedPawnDestroyed);
+	void ApplyPossessedPawnChange(APawn* OldPawn, APawn* NewPawn, bool bOldCameraSourceTrackedPawn);
+	bool HandlePendingPossessionTicker(float DeltaTime);
 	void RefreshActiveCameraEvents(UGKitCameraContextDefinition* Context);
 	bool ApplyContextSelection(UGKitCameraContextDefinition* Context, AActor* Source, UCameraComponent* Camera,
 		const FViewTargetTransitionParams& Transition, bool bApplyMode, FName ModeId);
@@ -374,6 +388,7 @@ private:
 
 	UFUNCTION() void HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn);
 	UFUNCTION() void HandlePossessedPawnRestarted(APawn* Pawn);
+	UFUNCTION() void HandlePendingPossessionControllerEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
 	UFUNCTION() void HandleWorldReadinessRequested(UWorld* World);
 	UFUNCTION() void HandleTargetEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
 	UFUNCTION() void HandleCameraSourceEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);

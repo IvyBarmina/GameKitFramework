@@ -89,11 +89,13 @@ void UGKitUIRootWidget::BindInteractionCameraDirector(AGKitCameraDirector* Direc
 	if (IsValid(PreviousDirector))
 	{
 		PreviousDirector->OnActiveCameraComponentChanged.RemoveDynamic(this, &ThisClass::HandleActiveCameraComponentChanged);
+		PreviousDirector->OnCameraPossessionResolved.RemoveAll(this);
 	}
 	InteractionCameraDirector = IsValid(Director) ? Director : nullptr;
 	if (IsValid(Director))
 	{
 		Director->OnActiveCameraComponentChanged.AddUniqueDynamic(this, &ThisClass::HandleActiveCameraComponentChanged);
+		Director->OnCameraPossessionResolved.AddUObject(this, &ThisClass::HandleCameraPossessionResolved);
 	}
 }
 
@@ -169,6 +171,17 @@ void UGKitUIRootWidget::HandleActiveCameraComponentChanged(UCameraComponent* Cam
 		static_cast<unsigned long long>(GFrameCounter));
 	BindInteractionPawn(nullptr);
 	ResolveInteractionSource(nullptr);
+}
+
+void UGKitUIRootWidget::HandleCameraPossessionResolved(APawn* PossessedPawn)
+{
+	APlayerController* OwningPlayer = InteractionOwningPlayer.Get();
+	if (!IsValid(OwningPlayer) || OwningPlayer->GetPawn() != PossessedPawn)
+	{
+		return;
+	}
+	BindInteractionPawn(PossessedPawn);
+	ResolveInteractionSource(PossessedPawn);
 }
 
 void UGKitUIRootWidget::HandleInteractionPawnRestarted(APawn* Pawn)

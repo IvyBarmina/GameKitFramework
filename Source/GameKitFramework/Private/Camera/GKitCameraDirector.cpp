@@ -7,8 +7,10 @@
 #include "Camera/GKitCameraSyncComponent.h"
 #include "Camera/GKitPawnCameraSourceComponent.h"
 #include "Camera/GKitTargetCameraActor.h"
+#include "Camera/GKitCameraTrackingComponent.h"
 #include "Application/Composition/GKitApplicationSubsystem.h"
 #include "CommonInputSubsystem.h"
+#include "Containers/Ticker.h"
 #include "EnhancedInputComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/LocalPlayer.h"
@@ -60,6 +62,21 @@ namespace
 			return !IsValid(Camera->Get()) || Camera->Get()->GetOwner() == Actor;
 		}
 		return true;
+	}
+
+	bool IsCameraSourceTrackingPawn(AActor* Source, const APawn* Pawn)
+	{
+		if (!IsValid(Source) || !IsValid(Pawn)) return false;
+		if (Source == Pawn) return true;
+		if (const AGKitTargetCameraActor* LegacyRig = Cast<AGKitTargetCameraActor>(Source);
+			LegacyRig && LegacyRig->GetTarget() == Pawn) return true;
+		if (const UGKitCameraOperatorComponent* Operator = GetCameraOperator(Source))
+		{
+			const UGKitCameraTrackingComponent* Anchor = Operator->GetCameraAnchor();
+			return IsValid(Anchor) && (Anchor->TargetActor == Pawn
+				|| (IsValid(Anchor->TargetComponent) && Anchor->TargetComponent->GetOwner() == Pawn));
+		}
+		return false;
 	}
 }
 
@@ -372,6 +389,7 @@ void AGKitCameraDirector::UpdateCameraRuntime(const float DeltaTime)
 
 void AGKitCameraDirector::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	ClearPendingPossessionReconciliation();
 	RemoveEnhancedInputBindings();
 	if (APlayerController* Controller = GetOwningLocalController())
 	{
@@ -2176,17 +2194,36 @@ void AGKitCameraDirector::HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewP
 	if (!IsValid(NewPawn) && IsValid(OldPawn))
 	{
 		// UE emits this intermediate notification when Possess is repeated for the same Pawn.
-		// Keep the current camera and bindings; reconcile against Controller->GetPawn() before POV.
+		// Preserve camera/request state and resolve it once against Controller->GetPawn().
 		bPossessionReconcilePending = true;
 		PendingReleasedPawn = OldPawn;
+		PendingCameraSource = GetActiveCameraSource();
+		bPendingCameraSourceTrackedPawn = bSceneCameraFromPossessedPawn
+			|| CameraViewTarget.Get() == OldPawn || IsCameraSourceTrackingPawn(PendingCameraSource.Get(), OldPawn);
+		PendingPossessionController = Controller;
+		SchedulePendingPossessionReconciliation();
 		UE_LOG(LogGKitCameraDirectorManager, Log,
-			TEXT("[PossessionReconcilePending][Frame=%llu] Pawn=%s CurrentPawn=%s CameraStatePreserved=1"),
+			TEXT("[PossessionReconcilePending][Frame=%llu] Pawn=%s CurrentPawn=%s CameraStatePreserved=1 DeferredCheck=%s"),
 			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(OldPawn),
-			*GetNameSafe(Controller ? Controller->GetPawn() : nullptr));
+			*GetNameSafe(Controller ? Controller->GetPawn() : nullptr),
+			PendingPossessionTickerHandle.IsValid() ? TEXT("scheduled") : TEXT("unavailable"));
 		return;
 	}
-	bPossessionReconcilePending = false;
-	PendingReleasedPawn.Reset();
+	if (IsValid(NewPawn) && bPossessionReconcilePending)
+	{
+		// The new Pawn is already installed by the Controller; use the same pending resolver.
+		ReconcilePendingPossessionChange();
+		return;
+	}
+	const bool bOldCameraSourceTrackedPawn = bSceneCameraFromPossessedPawn
+		|| CameraViewTarget.Get() == OldPawn || IsCameraSourceTrackingPawn(GetActiveCameraSource(), OldPawn);
+	ClearPendingPossessionReconciliation();
+	ApplyPossessedPawnChange(OldPawn, NewPawn, bOldCameraSourceTrackedPawn);
+}
+
+void AGKitCameraDirector::ApplyPossessedPawnChange(APawn* OldPawn, APawn* NewPawn,
+	const bool bOldCameraSourceTrackedPawn)
+{
 	if (IsValid(NewPawn) && NewPawn == FollowPawn.Get())
 	{
 		// A same-Pawn possession is a lifecycle restart, not a camera source transition.
@@ -2202,7 +2239,8 @@ void AGKitCameraDirector::HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewP
 	const bool bWasCustomPawnRig = (CameraViewMode == EGKitCameraMode::CustomRig || CameraViewMode == EGKitCameraMode::ThirdPerson)
 		&& ((IsValid(CustomRigCamera) && CustomRigCamera->GetTarget() == OldPawn)
 			|| (CameraViewMode == EGKitCameraMode::CustomRig && ActiveContextSource.IsValid()
-				&& CameraViewTarget.Get() == OldPawn));
+				&& CameraViewTarget.Get() == OldPawn)
+			|| bOldCameraSourceTrackedPawn);
 	const bool bMayFollowPossession = CameraRequestOrder.Num() == 0
 		|| (IsValid(ActiveContext.Get()) && ActiveContext->bFollowPossession);
 	if (IsValid(NewPawn)
@@ -2224,9 +2262,61 @@ void AGKitCameraDirector::HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewP
 		AppliedCameraComponent.Reset();
 		ApplyCameraViewRequest();
 	}
+	OnCameraPossessionResolved.Broadcast(NewPawn);
 }
 
-void AGKitCameraDirector::ReconcilePendingPossessionChange()
+void AGKitCameraDirector::SchedulePendingPossessionReconciliation()
+{
+	if (!bPossessionReconcilePending)
+	{
+		return;
+	}
+
+	if (APlayerController* Controller = PendingPossessionController.Get())
+	{
+		Controller->OnEndPlay.AddUniqueDynamic(this, &ThisClass::HandlePendingPossessionControllerEndPlay);
+	}
+	if (!PendingPossessionTickerHandle.IsValid())
+	{
+		PendingPossessionTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateUObject(this, &ThisClass::HandlePendingPossessionTicker));
+	}
+}
+
+void AGKitCameraDirector::ClearPendingPossessionReconciliation()
+{
+	if (PendingPossessionTickerHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(PendingPossessionTickerHandle);
+		PendingPossessionTickerHandle.Reset();
+	}
+	if (APlayerController* Controller = PendingPossessionController.Get())
+	{
+		Controller->OnEndPlay.RemoveDynamic(this, &ThisClass::HandlePendingPossessionControllerEndPlay);
+	}
+	PendingPossessionController.Reset();
+	PendingReleasedPawn.Reset();
+	PendingCameraSource.Reset();
+	bPendingCameraSourceTrackedPawn = false;
+	bPossessionReconcilePending = false;
+}
+
+bool AGKitCameraDirector::HandlePendingPossessionTicker(float)
+{
+	PendingPossessionTickerHandle.Reset();
+	ReconcilePendingPossessionChange();
+	return false;
+}
+
+void AGKitCameraDirector::HandlePendingPossessionControllerEndPlay(AActor* Actor, EEndPlayReason::Type)
+{
+	if (PendingPossessionController.HasSameIndexAndSerialNumber(TWeakObjectPtr<AActor>(Actor)))
+	{
+		ReconcilePendingPossessionChange(true);
+	}
+}
+
+void AGKitCameraDirector::ReconcilePendingPossessionChange(const bool bControllerTearingDown, APawn* DestroyedPawn)
 {
 	if (!bPossessionReconcilePending)
 	{
@@ -2234,12 +2324,19 @@ void AGKitCameraDirector::ReconcilePendingPossessionChange()
 	}
 
 	APawn* ReleasedPawn = PendingReleasedPawn.Get();
-	APlayerController* Controller = GetOwningLocalController();
-	APawn* CurrentPawn = IsValid(Controller) ? Controller->GetPawn() : nullptr;
-	bPossessionReconcilePending = false;
-	PendingReleasedPawn.Reset();
+	const bool bReleasedPawnDestroyed = DestroyedPawn && PendingReleasedPawn.HasSameIndexAndSerialNumber(
+		TWeakObjectPtr<APawn>(DestroyedPawn));
+	if (bReleasedPawnDestroyed && !ReleasedPawn) ReleasedPawn = DestroyedPawn;
+	AActor* PreviousCameraSource = PendingCameraSource.Get();
+	const bool bPreviousSourceTrackedPawn = bPendingCameraSourceTrackedPawn;
+	APlayerController* Controller = PendingPossessionController.Get();
+	if (!IsValid(Controller)) Controller = GetOwningLocalController();
+	const bool bControllerUnavailable = !IsValid(Controller) || Controller->IsActorBeingDestroyed();
+	APawn* CurrentPawn = !bControllerTearingDown && !bControllerUnavailable ? Controller->GetPawn() : nullptr;
+	if (bReleasedPawnDestroyed && CurrentPawn == DestroyedPawn) CurrentPawn = nullptr;
+	ClearPendingPossessionReconciliation();
 
-	if (IsValid(ReleasedPawn) && CurrentPawn == ReleasedPawn)
+	if (!bControllerTearingDown && !bControllerUnavailable && IsValid(ReleasedPawn) && CurrentPawn == ReleasedPawn)
 	{
 		// Possess(same Pawn) completed before camera evaluation. No ViewTarget or request changes.
 		FollowPawn = ReleasedPawn;
@@ -2251,53 +2348,122 @@ void AGKitCameraDirector::ReconcilePendingPossessionChange()
 		return;
 	}
 
-	if (IsValid(CurrentPawn))
+	if (!bControllerTearingDown && !bControllerUnavailable && IsValid(CurrentPawn))
 	{
 		UE_LOG(LogGKitCameraDirectorManager, Log,
 			TEXT("[PossessionChangedBeforePOV][Frame=%llu] Old=%s New=%s"),
 			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(ReleasedPawn), *GetNameSafe(CurrentPawn));
-		HandlePossessedPawnChanged(ReleasedPawn, CurrentPawn);
+		ApplyPossessedPawnChange(ReleasedPawn, CurrentPawn, bPreviousSourceTrackedPawn);
 		return;
 	}
 
-	HandleConfirmedPossessionLoss(ReleasedPawn);
+	HandleConfirmedPossessionLoss(ReleasedPawn, PreviousCameraSource, bPreviousSourceTrackedPawn,
+		bControllerTearingDown || bControllerUnavailable, bReleasedPawnDestroyed);
 }
 
-void AGKitCameraDirector::HandleConfirmedPossessionLoss(APawn* ReleasedPawn)
+void AGKitCameraDirector::HandleConfirmedPossessionLoss(APawn* ReleasedPawn, AActor* PendingSource,
+	const bool bPendingSourceTrackedPawn, const bool bControllerTearingDown, const bool bReleasedPawnDestroyed)
 {
 	APlayerController* Controller = GetOwningLocalController();
-	if (!IsValid(ReleasedPawn) || ReleasedPawn != FollowPawn.Get() || !IsValid(Controller)
-		|| IsValid(Controller->GetPawn()))
+	APawn* PreviousPawn = ReleasedPawn ? ReleasedPawn : FollowPawn.Get();
+	if ((IsValid(PreviousPawn) && IsValid(FollowPawn.Get()) && PreviousPawn != FollowPawn.Get())
+		|| (IsValid(Controller) && !bControllerTearingDown && IsValid(Controller->GetPawn())
+			&& !(bReleasedPawnDestroyed && Controller->GetPawn() == PreviousPawn)))
 	{
 		return;
 	}
 
+	const bool bHasValidRequest = CameraRequestOrder.Num() > 0 && IsValid(GetActiveCameraSource());
+	const bool bTemporaryOwnerActive = bExternalCameraControl || bCinematicActive || bCinematicHandoffPending
+		|| bCinematicEndAwaitingHandoff || ActiveFocusHandle.IsValid() || IsValid(FocusCamera) || bHasValidRequest;
 	const bool bWasPawnCamera = CameraViewMode == EGKitCameraMode::Scene && bSceneCameraFromPossessedPawn;
+	const bool bWasFollowPawnRig = CameraViewMode == EGKitCameraMode::Follow && IsValid(PreviousPawn)
+		&& IsValid(FollowCamera) && FollowCamera->GetTarget() == PreviousPawn;
 	const bool bWasCustomPawnRig = (CameraViewMode == EGKitCameraMode::CustomRig || CameraViewMode == EGKitCameraMode::ThirdPerson)
-		&& ((IsValid(CustomRigCamera) && CustomRigCamera->GetTarget() == ReleasedPawn)
-			|| (CameraViewMode == EGKitCameraMode::CustomRig && ActiveContextSource.IsValid()
-				&& CameraViewTarget.Get() == ReleasedPawn));
+		&& IsValid(PreviousPawn)
+		&& ((IsValid(CustomRigCamera) && CustomRigCamera->GetTarget() == PreviousPawn)
+			|| (CameraViewMode == EGKitCameraMode::ThirdPerson && IsValid(ThirdPersonCamera)
+				&& ThirdPersonCamera->GetTarget() == PreviousPawn)
+			|| (CameraViewMode == EGKitCameraMode::CustomRig && CameraViewTarget.Get() == PreviousPawn));
+	const UGKitCameraOperatorComponent* ActiveOperator = GetCameraOperator(GetActiveCameraSource());
+	const UGKitCameraTrackingComponent* ActiveAnchor = IsValid(ActiveOperator) ? ActiveOperator->GetCameraAnchor() : nullptr;
+	const bool bGenericRigTracksPawn = CameraViewMode == EGKitCameraMode::CustomRig && IsValid(PreviousPawn)
+		&& IsValid(ActiveAnchor) && (ActiveAnchor->TargetActor == PreviousPawn
+			|| (IsValid(ActiveAnchor->TargetComponent) && ActiveAnchor->TargetComponent->GetOwner() == PreviousPawn));
+	const bool bDirectPawnView = IsValid(PreviousPawn) && CameraViewTarget.Get() == PreviousPawn;
+	AActor* ActiveSource = GetActiveCameraSource();
+	const bool bPendingPawnSourceStillActive = bPendingSourceTrackedPawn
+		&& (!IsValid(ActiveSource) || ActiveSource == PendingSource);
+	const bool bShouldClearPawnView = !bTemporaryOwnerActive
+		&& (bWasPawnCamera || bWasFollowPawnRig || bWasCustomPawnRig || bGenericRigTracksPawn
+			|| bDirectPawnView || bPendingPawnSourceStillActive);
+	AActor* PawnBoundRuntimeSource = bShouldClearPawnView
+		? (IsValid(ActiveSource) ? ActiveSource : PendingSource) : nullptr;
+	bool bDestroyPawnBoundRuntimeSource = false;
+	if (bShouldClearPawnView && IsValid(PawnBoundRuntimeSource) && IsValid(Controller)
+		&& PawnBoundRuntimeSource->GetOwner() == Controller)
+	{
+		const AGKitTargetCameraActor* LegacyRig = Cast<AGKitTargetCameraActor>(PawnBoundRuntimeSource);
+		const UGKitCameraOperatorComponent* SourceOperator = GetCameraOperator(PawnBoundRuntimeSource);
+		const UGKitCameraTrackingComponent* SourceAnchor = IsValid(SourceOperator) ? SourceOperator->GetCameraAnchor() : nullptr;
+		bDestroyPawnBoundRuntimeSource = (bPendingPawnSourceStillActive && PendingSource == PawnBoundRuntimeSource)
+			|| (IsValid(PreviousPawn) && LegacyRig && LegacyRig->GetTarget() == PreviousPawn)
+			|| (IsValid(PreviousPawn) && IsValid(SourceAnchor) && (SourceAnchor->TargetActor == PreviousPawn
+				|| (IsValid(SourceAnchor->TargetComponent) && SourceAnchor->TargetComponent->GetOwner() == PreviousPawn)));
+	}
 	UE_LOG(LogGKitCameraDirectorManager, Log,
-		TEXT("[PossessionLossSettled][Frame=%llu] Pawn=%s Mode=%d Source=%s Camera=%s PawnCamera=%d PawnRig=%d"),
-		static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(ReleasedPawn), static_cast<int32>(CameraViewMode),
-		*GetNameSafe(GetActiveCameraSource()), *GetNameSafe(GetActiveCameraComponent()), bWasPawnCamera, bWasCustomPawnRig);
+		TEXT("[PossessionLossConfirmed][Frame=%llu] Pawn=%s Mode=%d Source=%s Camera=%s ClearPawnView=%d PreserveTemporary=%d ControllerTearingDown=%d"),
+		static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(PreviousPawn), static_cast<int32>(CameraViewMode),
+		*GetNameSafe(GetActiveCameraSource()), *GetNameSafe(GetActiveCameraComponent()), bShouldClearPawnView,
+		bTemporaryOwnerActive, bControllerTearingDown);
 
 	FollowPawn = nullptr;
 	BindPossessedPawnRestart(nullptr);
 	SyncCameraSync(nullptr);
-	if (CameraViewMode == EGKitCameraMode::Follow || bWasPawnCamera || bWasCustomPawnRig)
+	if (bShouldClearPawnView)
 	{
-		RetireCustomRigIfReplaced(nullptr);
 		if (AActor* Old = CameraViewTarget.Get()) Old->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleTargetEndPlay);
+		if (AActor* OldSource = AppliedViewTarget.Get()) OldSource->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleTargetEndPlay);
 		CameraViewMode = EGKitCameraMode::None;
 		CameraViewTarget.Reset();
 		CustomRigCamera = nullptr;
+		if (PawnBoundRuntimeSource == ThirdPersonCamera) ThirdPersonCamera = nullptr;
+		if (PawnBoundRuntimeSource == FollowCamera) FollowCamera = nullptr;
+		if (PawnBoundRuntimeSource == OrbitCamera) OrbitCamera = nullptr;
+		if (PawnBoundRuntimeSource == RuntimeOrbitCamera) RuntimeOrbitCamera = nullptr;
 		SceneCameraSource.Reset();
 		bSceneCameraFromPossessedPawn = false;
+		ActiveContextSource.Reset();
+		ActiveContext = nullptr;
 		AppliedViewTarget.Reset();
 		AppliedCameraComponent.Reset();
-		ApplyCameraViewRequest();
+		if (!bControllerTearingDown && IsValid(Controller))
+		{
+			FViewTargetTransitionParams Cut;
+			Cut.BlendTime = 0.0f;
+			ApplyViewTarget(Controller, ++CameraRequestRevision, Cut);
+			OnActiveCameraComponentChanged.Broadcast(nullptr);
+			RefreshActiveCameraEvents(nullptr);
+		}
+		else
+		{
+			InvalidateViewTarget(++CameraRequestRevision);
+			OnActiveCameraComponentChanged.Broadcast(nullptr);
+			RefreshActiveCameraEvents(nullptr);
+		}
+		if (bDestroyPawnBoundRuntimeSource && IsValid(PawnBoundRuntimeSource))
+		{
+			for (auto It = SpawnedContextRigs.CreateIterator(); It; ++It)
+			{
+				if (It.Value().Rig.Get() == PawnBoundRuntimeSource) It.RemoveCurrent();
+			}
+			RetiringContextRigs.Remove(PawnBoundRuntimeSource);
+			RetiringCustomRigCameras.Remove(Cast<AGKitTargetCameraActor>(PawnBoundRuntimeSource));
+			UnregisterCameraSource(PawnBoundRuntimeSource);
+			PawnBoundRuntimeSource->Destroy();
+		}
 	}
+	OnCameraPossessionResolved.Broadcast(nullptr);
 }
 
 void AGKitCameraDirector::BindPossessedPawnRestart(APawn* Pawn)
@@ -2325,14 +2491,7 @@ void AGKitCameraDirector::HandlePossessedPawnRestarted(APawn* Pawn)
 	{
 		return;
 	}
-	if (bPossessionReconcilePending && PendingReleasedPawn.Get() == Pawn)
-	{
-		bPossessionReconcilePending = false;
-		PendingReleasedPawn.Reset();
-		UE_LOG(LogGKitCameraDirectorManager, Log,
-			TEXT("[SamePawnRepossessNoChange][Frame=%llu] Pawn=%s confirmed by restart callback; preserving Camera Request."),
-			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(Pawn));
-	}
+	if (bPossessionReconcilePending) ReconcilePendingPossessionChange();
 	FollowPawn = Pawn;
 	bLogNextLookInput = true;
 	bLogNextZoomInput = true;
@@ -2425,6 +2584,13 @@ void AGKitCameraDirector::HandleWorldReadinessRequested(UWorld* World)
 
 void AGKitCameraDirector::HandleTargetEndPlay(AActor* Actor, EEndPlayReason::Type)
 {
+	APawn* EndingPawn = Cast<APawn>(Actor);
+	if (bPossessionReconcilePending && EndingPawn && PendingReleasedPawn.HasSameIndexAndSerialNumber(
+		TWeakObjectPtr<APawn>(EndingPawn)))
+	{
+		// Resolve a destroyed/unloaded old Pawn before its target callback clears the logical camera source.
+		ReconcilePendingPossessionChange(false, Cast<APawn>(Actor));
+	}
 	TArray<FString> ExpiredRigKeys;
 	for (const TPair<FString, FGKitSpawnedContextRigCacheEntry>& Entry : SpawnedContextRigs)
 	{

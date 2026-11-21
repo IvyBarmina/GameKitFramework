@@ -126,6 +126,7 @@ private:
 	void BindInteractionPawn(APawn* Pawn);
 	void SetInteractionSource(UGKitInteractorComponent* InInteractor);
 	void BindInteractionCameraDirector(AGKitCameraDirector* Director);
+	void HandleCameraPossessionResolved(APawn* PossessedPawn);
 	UFUNCTION()
 	void HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn);
 	UFUNCTION()
