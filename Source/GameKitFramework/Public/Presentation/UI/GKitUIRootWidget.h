@@ -7,6 +7,7 @@
 #include "GKitUIRootWidget.generated.h"
 
 class UCommonActivatableWidgetStack;
+class UCameraComponent;
 class UPanelWidget;
 class APawn;
 class APlayerController;
@@ -14,6 +15,7 @@ class UGKitInteractionViewWidget;
 class UGKitInteractorComponent;
 class UGKitCineShuttersWidget;
 class UGKitUIFlowSubsystem;
+class AGKitCameraDirector;
 
 /** Blueprint-authored UI composition. Runtime owns only registration and transient notification scheduling. */
 UCLASS(BlueprintType, Blueprintable)
@@ -121,13 +123,21 @@ private:
 	void PumpNotificationQueue();
 	void HandleNotificationFinished(UGKitNotificationViewWidget* FinishedView);
 	void ResolveInteractionSource(APawn* Pawn);
+	void BindInteractionPawn(APawn* Pawn);
 	void SetInteractionSource(UGKitInteractorComponent* InInteractor);
+	void BindInteractionCameraDirector(AGKitCameraDirector* Director);
 	UFUNCTION()
 	void HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn);
+	UFUNCTION()
+	void HandleActiveCameraComponentChanged(UCameraComponent* CameraComponent);
+	UFUNCTION()
+	void HandleInteractionPawnRestarted(APawn* Pawn);
 	UFUNCTION()
 	void HandleInteractionPresentationChanged(FGKitInteractionPresentationData PresentationData);
 	void RefreshInteractionPresentation();
 	TWeakObjectPtr<APlayerController> InteractionOwningPlayer;
+	TWeakObjectPtr<AGKitCameraDirector> InteractionCameraDirector;
+	TWeakObjectPtr<APawn> InteractionPawn;
 	TWeakObjectPtr<UGKitInteractorComponent> RegisteredInteractor;
 	UPROPERTY(Transient) TObjectPtr<UGKitInteractionViewWidget> InteractionView = nullptr;
 };

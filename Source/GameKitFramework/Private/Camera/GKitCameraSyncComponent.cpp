@@ -9,10 +9,35 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogGKitCameraSync, Log, All);
 
+namespace
+{
+	EGKitCameraControlPolicy ToLegacyCameraControlPolicy(const FGKitCameraPawnRotationPolicy& Policy)
+	{
+		if (Policy.bUseControllerRotationYaw || Policy.bUseControllerDesiredRotation)
+		{
+			return EGKitCameraControlPolicy::CameraFacing;
+		}
+		return Policy.bOrientRotationToMovement
+			? EGKitCameraControlPolicy::MovementOriented
+			: EGKitCameraControlPolicy::FreeLook;
+	}
+
+	void SetCharacterYawRateIfChanged(UCharacterMovementComponent* Movement, const float YawRate)
+	{
+		if (IsValid(Movement) && FMath::IsFinite(YawRate)
+			&& !FMath::IsNearlyEqual(Movement->RotationRate.Yaw, YawRate, 0.1f))
+		{
+			Movement->RotationRate.Yaw = YawRate;
+		}
+	}
+}
+
 UGKitCameraSyncComponent::UGKitCameraSyncComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
-	PrimaryComponentTick.TickGroup = TG_PostPhysics;
+	PrimaryComponentTick.bStartWithTickEnabled = false;
+	PrimaryComponentTick.TickGroup = TG_PrePhysics;
+	PrimaryComponentTick.EndTickGroup = TG_PrePhysics;
 }
 
 void UGKitCameraSyncComponent::BeginPlay()
@@ -35,80 +60,56 @@ void UGKitCameraSyncComponent::TickComponent(const float DeltaTime, const ELevel
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 	AGKitCameraDirector* Director = BoundDirector.Get();
-	if (!IsValid(Director)) return;
+	if (!IsValid(Director))
+	{
+		UnbindCameraDirector(nullptr);
+		return;
+	}
+	APawn* Pawn = Cast<APawn>(GetOwner());
+	if (!IsValid(Pawn) || Pawn->GetController() != BoundController.Get())
+	{
+		UnbindCameraDirector(Director);
+		return;
+	}
 
 	FGKitCameraPawnRotationPolicy Policy;
 	if (!Director->GetActivePawnRotationPolicy(Policy))
 	{
-		if (bRotationPolicyActive) ApplyPawnRotationPolicy(ActiveRotationPolicy, ActiveRotationInterpolationSpeed,
-			Director->GetCameraControlViewRotation(), false);
+		if (bRotationPolicyActive)
+		{
+			ApplyPawnRotationPolicy(ActiveRotationPolicy, ActiveRotationInterpolationSpeed, false);
+			BroadcastPawnCameraControlPolicy(Director->GetCameraControlPolicy(),
+				Director->GetCameraControlViewRotation(), false);
+		}
 		return;
 	}
 	const float InterpolationSpeed = Director->GetActivePawnRotationInterpolationSpeed();
-
 	if (!bRotationPolicyActive || Policy.ID != ActiveRotationPolicy.ID
 		|| Policy.bUseControllerRotationYaw != ActiveRotationPolicy.bUseControllerRotationYaw
 		|| Policy.bOrientRotationToMovement != ActiveRotationPolicy.bOrientRotationToMovement
 		|| Policy.bUseControllerDesiredRotation != ActiveRotationPolicy.bUseControllerDesiredRotation
 		|| !FMath::IsNearlyEqual(InterpolationSpeed, ActiveRotationInterpolationSpeed))
 	{
-		ApplyPawnRotationPolicy(Policy, InterpolationSpeed, Director->GetCameraControlViewRotation(), true);
+		ApplyPawnRotationPolicy(Policy, InterpolationSpeed, true);
 	}
+	const FRotator ViewRotation = Director->GetCameraControlViewRotation();
+	BroadcastPawnCameraControlPolicy(ToLegacyCameraControlPolicy(Policy), ViewRotation, true);
 
 	ACharacter* Character = Cast<ACharacter>(GetOwner());
 	UCharacterMovementComponent* Movement = BoundCharacterMovement.Get();
 	if (!IsValid(Character) || !IsValid(Movement) || !bRotationPolicyActive) return;
-
-	// Let CharacterMovement remain the rotation owner. The active Mode's interpolation
-	// speed scales its yaw rate only for policies that delegate orientation to it.
-	if (!ActiveRotationPolicy.bOrientRotationToMovement && !ActiveRotationPolicy.bUseControllerDesiredRotation)
-	{
-		Movement->RotationRate.Yaw = OriginalCharacterRotationRateYaw;
-		return;
-	}
-	if (ActiveRotationInterpolationSpeed <= 0.0f)
-	{
-		Movement->RotationRate.Yaw = 36000.0f;
-		return;
-	}
-
-	float TargetYaw = Character->GetActorRotation().Yaw;
-	bool bHasTargetYaw = false;
-	if (ActiveRotationPolicy.bUseControllerDesiredRotation)
-	{
-		const FRotator CameraRotation = Director->GetCameraControlViewRotation();
-		if (!CameraRotation.ContainsNaN())
-		{
-			TargetYaw = CameraRotation.Yaw;
-			bHasTargetYaw = true;
-		}
-	}
-	else if (ActiveRotationPolicy.bOrientRotationToMovement)
-	{
-		const FVector PlanarVelocity = Character->GetVelocity().GetSafeNormal2D();
-		if (!PlanarVelocity.IsNearlyZero())
-		{
-			TargetYaw = PlanarVelocity.Rotation().Yaw;
-			bHasTargetYaw = true;
-		}
-	}
-
-	if (bHasTargetYaw)
-	{
-		const float YawError = FMath::Abs(FMath::FindDeltaAngleDegrees(Character->GetActorRotation().Yaw, TargetYaw));
-		Movement->RotationRate.Yaw = FMath::Clamp(YawError * ActiveRotationInterpolationSpeed, 0.0f, 36000.0f);
-	}
-	else
-	{
-		Movement->RotationRate.Yaw = 0.0f;
-	}
+	UpdateCharacterMovementRotationRate(Character, Movement);
 }
 
 void UGKitCameraSyncComponent::BindCameraDirector(AGKitCameraDirector* Director)
 {
 	if (!IsValid(Director) || Director == BoundDirector.Get())
 	{
-		if (IsValid(Director)) HandleCameraControlPolicyChanged(Director->GetCameraControlPolicy(), Director->GetCameraControlViewRotation());
+		if (IsValid(Director))
+		{
+			SetComponentTickEnabled(true);
+			HandleCameraControlPolicyChanged(Director->GetCameraControlPolicy(), Director->GetCameraControlViewRotation());
+		}
 		return;
 	}
 	UnbindCameraDirector(BoundDirector.Get());
@@ -120,11 +121,15 @@ void UGKitCameraSyncComponent::BindCameraDirector(AGKitCameraDirector* Director)
 	}
 	BoundDirector = Director;
 	BoundController = Pawn->GetController();
+	SetComponentTickEnabled(true);
 	if (ACharacter* Character = Cast<ACharacter>(Pawn))
 	{
 		if (UCharacterMovementComponent* Movement = Character->GetCharacterMovement())
 		{
 			BoundCharacterMovement = Movement;
+			// CharacterMovement uses TG_PrePhysics too; this prerequisite applies dynamic yaw-rate
+			// updates before its PhysicsRotation step instead of one frame later.
+			Movement->AddTickPrerequisiteComponent(this);
 			bOriginalUseControllerRotationYaw = Character->bUseControllerRotationYaw;
 			bOriginalOrientRotationToMovement = Movement->bOrientRotationToMovement;
 			bOriginalUseControllerDesiredRotation = Movement->bUseControllerDesiredRotation;
@@ -144,6 +149,9 @@ void UGKitCameraSyncComponent::UnbindCameraDirector(AGKitCameraDirector* Directo
 	RestoreCharacterMovementSettings(true);
 	BoundDirector.Reset();
 	BoundController.Reset();
+	bRotationPolicyActive = false;
+	bHasNotifiedPawnPolicy = false;
+	SetComponentTickEnabled(false);
 }
 
 const FGKitPawnCameraContextOverride* UGKitCameraSyncComponent::FindContextOverride(
@@ -169,66 +177,126 @@ const FGKitPawnCameraContextOverride* UGKitCameraSyncComponent::FindContextOverr
 void UGKitCameraSyncComponent::HandleCameraControlPolicyChanged(
 	const EGKitCameraControlPolicy Policy, const FRotator ViewRotation)
 {
-	AGKitCameraDirector* Director = BoundDirector.Get();
-	ApplyCameraControlPolicy(Policy, ViewRotation, IsValid(Director) && Director->HasActiveCameraControlPolicy());
+	ApplyCameraControlPolicy(Policy, ViewRotation);
 }
 
 void UGKitCameraSyncComponent::ApplyCameraControlPolicy(
-	const EGKitCameraControlPolicy Policy, const FRotator ViewRotation, const bool bPolicyActive)
+	const EGKitCameraControlPolicy Policy, const FRotator ViewRotation)
 {
 	AGKitCameraDirector* Director = BoundDirector.Get();
 	FGKitCameraPawnRotationPolicy RotationPolicy;
 	const bool bHasDetailedPolicy = IsValid(Director) && Director->GetActivePawnRotationPolicy(RotationPolicy);
 	if (bHasDetailedPolicy)
 	{
-		ApplyPawnRotationPolicy(RotationPolicy, Director->GetActivePawnRotationInterpolationSpeed(), ViewRotation, bPolicyActive);
+		ApplyPawnRotationPolicy(RotationPolicy, Director->GetActivePawnRotationInterpolationSpeed(), true);
+		BroadcastPawnCameraControlPolicy(ToLegacyCameraControlPolicy(RotationPolicy), ViewRotation, true);
 		return;
 	}
-	if (ACharacter* Character = Cast<ACharacter>(GetOwner()); IsValid(Character) && bCapturedCharacterMovementSettings)
+	if (bRotationPolicyActive)
 	{
-		UCharacterMovementComponent* Movement = BoundCharacterMovement.Get();
-		if (!bPolicyActive) RestoreCharacterMovementSettings();
-		else if (IsValid(Movement))
-		{
-			Character->bUseControllerRotationYaw = false;
-			Movement->bOrientRotationToMovement = bOriginalOrientRotationToMovement;
-			Movement->bUseControllerDesiredRotation = false;
-		}
+		ApplyPawnRotationPolicy(ActiveRotationPolicy, ActiveRotationInterpolationSpeed, false);
 	}
-	OnPawnCameraControlPolicyChanged(Policy, ViewRotation, bPolicyActive);
+	BroadcastPawnCameraControlPolicy(Policy, ViewRotation, false);
 }
 
 void UGKitCameraSyncComponent::ApplyPawnRotationPolicy(
-	const FGKitCameraPawnRotationPolicy& Policy, const float InterpolationSpeed,
-	const FRotator ViewRotation, const bool bPolicyActive)
+	const FGKitCameraPawnRotationPolicy& Policy, const float InterpolationSpeed, const bool bPolicyActive)
 {
-	bRotationPolicyActive = bPolicyActive;
+	const bool bWasPolicyActive = bRotationPolicyActive;
+	const bool bPolicyFlagsChanged = !bWasPolicyActive
+		|| Policy.bUseControllerRotationYaw != ActiveRotationPolicy.bUseControllerRotationYaw
+		|| Policy.bOrientRotationToMovement != ActiveRotationPolicy.bOrientRotationToMovement
+		|| Policy.bUseControllerDesiredRotation != ActiveRotationPolicy.bUseControllerDesiredRotation;
 	if (bPolicyActive)
 	{
 		ActiveRotationPolicy = Policy;
-		ActiveRotationInterpolationSpeed = FMath::Max(0.0f, InterpolationSpeed);
+		ActiveRotationInterpolationSpeed = FMath::IsFinite(InterpolationSpeed)
+			? FMath::Max(0.0f, InterpolationSpeed)
+			: 0.0f;
 	}
 	if (ACharacter* Character = Cast<ACharacter>(GetOwner()); IsValid(Character) && bCapturedCharacterMovementSettings)
 	{
 		UCharacterMovementComponent* Movement = BoundCharacterMovement.Get();
 		if (!bPolicyActive)
 		{
-			RestoreCharacterMovementSettings();
+			if (bWasPolicyActive) RestoreCharacterMovementSettings();
 		}
-		else if (IsValid(Movement))
+		else if (IsValid(Movement) && bPolicyFlagsChanged)
 		{
 			Character->bUseControllerRotationYaw = Policy.bUseControllerRotationYaw;
 			Movement->bUseControllerDesiredRotation = Policy.bUseControllerDesiredRotation;
 			Movement->bOrientRotationToMovement = Policy.bOrientRotationToMovement;
+			if (!Policy.bOrientRotationToMovement && !Policy.bUseControllerDesiredRotation)
+			{
+				SetCharacterYawRateIfChanged(Movement, OriginalCharacterRotationRateYaw);
+			}
 		}
 	}
-	const EGKitCameraControlPolicy LegacyPolicy =
-		(Policy.bUseControllerRotationYaw || Policy.bUseControllerDesiredRotation)
-			? EGKitCameraControlPolicy::CameraFacing
-			: Policy.bOrientRotationToMovement
-				? EGKitCameraControlPolicy::MovementOriented
-				: EGKitCameraControlPolicy::FreeLook;
-	OnPawnCameraControlPolicyChanged(LegacyPolicy, ViewRotation, bPolicyActive);
+	bRotationPolicyActive = bPolicyActive;
+}
+
+void UGKitCameraSyncComponent::BroadcastPawnCameraControlPolicy(
+	const EGKitCameraControlPolicy Policy, const FRotator ViewRotation, const bool bPolicyActive)
+{
+	if (ViewRotation.ContainsNaN()) return;
+	if (bHasNotifiedPawnPolicy && LastNotifiedPolicy == Policy
+		&& bLastNotifiedPolicyActive == bPolicyActive
+		&& LastNotifiedViewRotation.Equals(ViewRotation, 0.05f)) return;
+
+	LastNotifiedPolicy = Policy;
+	bLastNotifiedPolicyActive = bPolicyActive;
+	LastNotifiedViewRotation = ViewRotation;
+	bHasNotifiedPawnPolicy = true;
+	OnPawnCameraControlPolicyChanged(Policy, ViewRotation, bPolicyActive);
+}
+
+void UGKitCameraSyncComponent::UpdateCharacterMovementRotationRate(
+	ACharacter* Character, UCharacterMovementComponent* Movement)
+{
+	if (!IsValid(Character) || !IsValid(Movement) || !bRotationPolicyActive) return;
+	if (!ActiveRotationPolicy.bOrientRotationToMovement && !ActiveRotationPolicy.bUseControllerDesiredRotation) return;
+
+	float DesiredYawRate = 0.0f;
+	if (ActiveRotationInterpolationSpeed <= 0.0f)
+	{
+		DesiredYawRate = 36000.0f;
+	}
+	else
+	{
+		float TargetYaw = 0.0f;
+		bool bHasTargetYaw = false;
+		if (ActiveRotationPolicy.bOrientRotationToMovement)
+		{
+			FVector MoveDirection = Character->GetPendingMovementInputVector().GetSafeNormal2D();
+			if (MoveDirection.IsNearlyZero()) MoveDirection = Movement->GetCurrentAcceleration().GetSafeNormal2D();
+			if (MoveDirection.IsNearlyZero()) MoveDirection = Character->GetVelocity().GetSafeNormal2D();
+			if (!MoveDirection.IsNearlyZero())
+			{
+				TargetYaw = MoveDirection.Rotation().Yaw;
+				bHasTargetYaw = true;
+			}
+		}
+		else if (ActiveRotationPolicy.bUseControllerDesiredRotation)
+		{
+			if (const AController* Controller = Character->GetController())
+			{
+				const FRotator ControlRotation = Controller->GetControlRotation();
+				if (!ControlRotation.ContainsNaN())
+				{
+					TargetYaw = ControlRotation.Yaw;
+					bHasTargetYaw = true;
+				}
+			}
+		}
+
+		if (bHasTargetYaw)
+		{
+			const float YawError = FMath::Abs(FMath::FindDeltaAngleDegrees(Character->GetActorRotation().Yaw, TargetYaw));
+			DesiredYawRate = FMath::Clamp(YawError * ActiveRotationInterpolationSpeed, 0.0f, 36000.0f);
+		}
+	}
+
+	SetCharacterYawRateIfChanged(Movement, DesiredYawRate);
 }
 
 void UGKitCameraSyncComponent::RestoreCharacterMovementSettings(const bool bForgetCapturedSettings)
@@ -240,6 +308,7 @@ void UGKitCameraSyncComponent::RestoreCharacterMovementSettings(const bool bForg
 	}
 	if (UCharacterMovementComponent* Movement = BoundCharacterMovement.Get())
 	{
+		if (bForgetCapturedSettings) Movement->RemoveTickPrerequisiteComponent(this);
 		Movement->bOrientRotationToMovement = bOriginalOrientRotationToMovement;
 		Movement->bUseControllerDesiredRotation = bOriginalUseControllerDesiredRotation;
 		Movement->RotationRate.Yaw = OriginalCharacterRotationRateYaw;

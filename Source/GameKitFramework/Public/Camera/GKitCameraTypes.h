@@ -30,6 +30,13 @@ enum class EGKitCameraControlPolicy : uint8
 	CameraFacing
 };
 
+UENUM(BlueprintType)
+enum class EGKitCameraControlRotationSyncPolicy : uint8
+{
+	CameraLook UMETA(DisplayName="Camera Look", ToolTip="Synchronize PlayerController ControlRotation with the Camera Operator's logical view direction."),
+	Preserve UMETA(DisplayName="Preserve", ToolTip="Do not write camera-driven values to PlayerController ControlRotation.")
+};
+
 USTRUCT(BlueprintType)
 struct GAMEKITFRAMEWORK_API FGKitCameraPawnRotationPolicy
 {
@@ -38,7 +45,7 @@ struct GAMEKITFRAMEWORK_API FGKitCameraPawnRotationPolicy
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Pawn Rotation", meta=(DisplayName="ID", FormerlySerializedAs="PolicyId", ToolTip="Stable identifier used by Camera Modes on this Operator."))
 	FName ID = TEXT("Independent");
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Pawn Rotation", meta=(DisplayName="Use Controller Rotation Yaw", ToolTip="Applied to the Pawn. When enabled, the Pawn follows the Controller yaw; the Director synchronizes that rotation with the active camera."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Pawn Rotation", meta=(DisplayName="Use Controller Rotation Yaw", ToolTip="Applied to the Pawn. When enabled, the Pawn follows Controller yaw. Camera-to-ControlRotation synchronization is configured separately in Control Rotation Sync Policy."))
 	bool bUseControllerRotationYaw = false;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Pawn Rotation", meta=(DisplayName="Orient Rotation to Movement", ToolTip="Applied to CharacterMovement. When enabled, a Character turns toward its movement direction."))
@@ -81,8 +88,8 @@ enum class EGKitCameraTrackingSlot : uint8
 UENUM(BlueprintType)
 enum class EGKitArmRotationMode : uint8
 {
-	Inherit,
-	Override
+	Inherit UMETA(DisplayName="Inherit", ToolTip="Use the SpringArm's authored relative rotation and normal parent/Controller inheritance. The Operator does not apply orbit input to the arm."),
+	Override UMETA(DisplayName="Override", ToolTip="Let the Camera Operator own the SpringArm orbit rotation. Orbit Look input is applied to the arm and external Controller rotation is not used as a second writer.")
 };
 
 UENUM(BlueprintType)
@@ -153,6 +160,8 @@ struct GAMEKITFRAMEWORK_API FGKitCameraSpringArmOverride
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SpringArm / Framing") bool bOverride = false;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SpringArm / Framing", meta=(EditCondition="bOverride", EditConditionHides)) bool bEnabled = true;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SpringArm / Framing", meta=(EditCondition="bOverride && bEnabled", EditConditionHides, ToolTip="Inherit keeps the SpringArm's authored relative rotation and parent/controller inheritance. Override lets the Camera Operator drive the orbit rotation and disables external rotation writers while active.")) EGKitArmRotationMode RotationMode = EGKitArmRotationMode::Override;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SpringArm / Framing", meta=(EditCondition="bOverride && bEnabled && RotationMode == EGKitArmRotationMode::Inherit", EditConditionHides, DisplayName="Override SpringArm Relative Rotation", ToolTip="Changes the authored relative SpringArm angle for this Mode while retaining inherited rotation ownership. Useful for fixed-angle views such as isometric cameras.")) bool bOverrideRelativeRotation = false;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SpringArm / Framing", meta=(EditCondition="bOverride && bEnabled && RotationMode == EGKitArmRotationMode::Inherit && bOverrideRelativeRotation", EditConditionHides, Units="deg", DisplayName="SpringArm Relative Rotation")) FRotator RelativeRotation = FRotator::ZeroRotator;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SpringArm / Framing", meta=(EditCondition="bOverride && bEnabled", EditConditionHides, ClampMin="0.0", Units="cm")) float ArmLength = 500.0f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SpringArm / Framing", meta=(EditCondition="bOverride && bEnabled", EditConditionHides, ClampMin="0.0", Units="cm")) float MinimumArmLength = 100.0f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SpringArm / Framing", meta=(EditCondition="bOverride && bEnabled", EditConditionHides, Units="cm")) float MaximumArmLength = 1800.0f;
@@ -213,6 +222,8 @@ struct GAMEKITFRAMEWORK_API FGKitCameraControlOverride
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Control / Pawn Policy", meta=(EditCondition="bOverride && bEnabled", EditConditionHides, ClampMin="0.0", DisplayName="Pawn Rotation Interpolation Speed", ToolTip="Scales CharacterMovement yaw turn speed when movement or controller-desired rotation owns facing. Zero applies rotation immediately. Direct Use Controller Rotation Yaw bypasses this interpolation.")) float PawnRotationInterpolationSpeed = 8.0f;
 	/** Kept under the original serialized name so existing rig Blueprints retain their authored policy until migrated. */
 	UPROPERTY() EGKitCameraControlPolicy PawnRotationIntent = EGKitCameraControlPolicy::FreeLook;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Control / Pawn Policy", meta=(EditCondition="bOverride && bEnabled", EditConditionHides, DisplayName="Control Rotation Sync Policy", ToolTip="Camera Look synchronizes ControlRotation with the Operator's logical view rotation. Preserve leaves ControlRotation untouched."))
+	EGKitCameraControlRotationSyncPolicy ControlRotationSyncPolicy = EGKitCameraControlRotationSyncPolicy::CameraLook;
 };
 
 /** A mode stores only authored groups that differ from its rig's component defaults. */
@@ -236,6 +247,7 @@ struct GAMEKITFRAMEWORK_API FGKitCameraOperatorSettings
 	FGKitCameraTrackingSettings AnchorTracking;
 	FGKitCameraTrackingSettings AimTracking;
 	EGKitArmRotationMode ArmRotationMode = EGKitArmRotationMode::Inherit;
+	FRotator BoomRelativeRotation = FRotator::ZeroRotator;
 	float ArmLength = 500.0f;
 	float MinimumArmLength = 100.0f;
 	float MaximumArmLength = 1800.0f;
@@ -270,6 +282,7 @@ struct GAMEKITFRAMEWORK_API FGKitCameraOperatorSettings
 	bool bPreserveAimRoll = true;
 	bool bCameraEnabled = true;
 	EGKitCameraInputRouting InputRouting = EGKitCameraInputRouting::SpringArm;
+	EGKitCameraControlRotationSyncPolicy ControlRotationSyncPolicy = EGKitCameraControlRotationSyncPolicy::CameraLook;
 	FGKitCameraPawnRotationPolicy PawnRotationPolicy;
 	float PawnRotationInterpolationSpeed = 8.0f;
 	bool bControlEnabled = true;

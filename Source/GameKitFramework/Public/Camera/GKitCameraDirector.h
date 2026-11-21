@@ -24,6 +24,13 @@ class UGKitPawnCameraSourceComponent;
 struct FInputActionValue;
 struct FGKitPawnCameraContextOverride;
 
+struct FGKitSpawnedContextRigCacheEntry
+{
+	TWeakObjectPtr<AActor> Rig;
+	double LastUsedSeconds = 0.0;
+	double IdleSinceSeconds = -1.0;
+};
+
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitDirectorCameraComponentChanged, UCameraComponent*, CameraComponent);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FGKitActiveCameraSourceChanged, AActor*, Source, UCameraComponent*, Camera, UGKitCameraContextDefinition*, Context);
 
@@ -235,6 +242,7 @@ protected:
 private:
 	TMap<TWeakObjectPtr<AActor>, TWeakObjectPtr<UCameraComponent>> RegisteredCameraSources;
 	TWeakObjectPtr<AActor> ExpectedViewTarget;
+	bool bWarnedAutoManageActiveCameraTarget = false;
 	int64 ExpectedRevision = INDEX_NONE;
 	int64 EvaluatedRevision = INDEX_NONE;
 	bool bExternalCameraControl = false;
@@ -274,6 +282,9 @@ private:
 	bool bHasLookBinding = false;
 	bool bHasZoomBinding = false;
 	bool bHasCinematicSkipBinding = false;
+	bool bLogNextLookInput = false;
+	bool bLogNextZoomInput = false;
+	bool bPossessionReconcilePending = false;
 	EGKitCameraControlPolicy CameraControlPolicy = EGKitCameraControlPolicy::FreeLook;
 	EGKitCameraMode CameraViewMode = EGKitCameraMode::None;
 	int64 CameraRequestRevision = 0;
@@ -299,7 +310,7 @@ private:
 	TMap<FGuid, EGKitCameraMode> CameraRequestModes;
 	TMap<FGuid, FName> CameraRequestOperatorModes;
 	TArray<FGuid> CameraRequestOrder;
-	TMap<FString, TWeakObjectPtr<AActor>> SpawnedContextRigs;
+	TMap<FString, FGKitSpawnedContextRigCacheEntry> SpawnedContextRigs;
 	TWeakObjectPtr<AActor> PreContextRequestSource;
 	TWeakObjectPtr<UCameraComponent> PreContextRequestCamera;
 	TWeakObjectPtr<AActor> PreContextRequestTarget;
@@ -309,10 +320,13 @@ private:
 	FName PreContextOperatorMode = NAME_None;
 	TWeakObjectPtr<UGKitCameraSyncComponent> ActiveCameraSync;
 	TWeakObjectPtr<APawn> CameraSyncPawn;
+	TWeakObjectPtr<APawn> RestartObservedPawn;
+	TWeakObjectPtr<APawn> PendingReleasedPawn;
 	TWeakObjectPtr<AActor> LastBroadcastSource;
 	TWeakObjectPtr<UCameraComponent> LastBroadcastCamera;
 	TWeakObjectPtr<UGKitCameraContextDefinition> LastBroadcastContext;
 	bool bCameraControlPolicyActive = false;
+	double NextRuntimeRigCachePruneSeconds = 0.0;
 
 	float MouseLookDegreesPerInputUnit = 0.12f;
 	float GamepadLookDegreesPerSecond = 180.0f;
@@ -332,6 +346,8 @@ private:
 	void RemoveEnhancedInputBindings();
 	void SelectStartupCamera(APawn* Pawn);
 	void BroadcastCameraControlPolicy();
+	void ApplyControlRotationSync(EGKitCameraControlRotationSyncPolicy Policy, const FRotator& LogicalLookRotation);
+	void SynchronizeControlRotationFromOperator(const UGKitCameraOperatorComponent* Operator);
 	void ApplyLookInputToControlRotation(APlayerController* Controller, FVector2D Axis, bool bMouseDelta, float DeltaSeconds);
 	bool InitializeCameraContext(UGKitCameraContextDefinition* Context, const FGKitCameraContextRequestParams& Params,
 		const FViewTargetTransitionParams* TransitionOverride, AActor*& OutSource, UCameraComponent*& OutCamera,
@@ -339,10 +355,15 @@ private:
 	UGKitCameraContextDefinition* FindContext(UGKitCameraContextDefinition* Context, bool& bOutAmbiguous) const;
 	const FGKitPawnCameraContextOverride* FindPawnContextOverride(UGKitCameraContextDefinition* Context, bool& bOutAmbiguous) const;
 	void SyncCameraSync(APawn* Pawn);
+	void BindPossessedPawnRestart(APawn* Pawn);
+	void ReconcilePendingPossessionChange();
+	void HandleConfirmedPossessionLoss(APawn* ReleasedPawn);
 	void RefreshActiveCameraEvents(UGKitCameraContextDefinition* Context);
 	bool ApplyContextSelection(UGKitCameraContextDefinition* Context, AActor* Source, UCameraComponent* Camera,
 		const FViewTargetTransitionParams& Transition, bool bApplyMode, FName ModeId);
 	bool IsContextRigCached(const AActor* Rig) const;
+	bool IsContextRigInUse(const AActor* Rig) const;
+	void PruneSpawnedContextRigCache();
 	void RetireActiveContextRigIfNeeded(AActor* NewSource);
 	void RetireReleasedContextRigIfNeeded(AActor* ReleasedSource);
 	bool ActivateCameraRequest(FGuid Handle, const FViewTargetTransitionParams& Transition);
@@ -352,6 +373,7 @@ private:
 	FViewTargetTransitionParams GetDefaultViewTransition() const;
 
 	UFUNCTION() void HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn);
+	UFUNCTION() void HandlePossessedPawnRestarted(APawn* Pawn);
 	UFUNCTION() void HandleWorldReadinessRequested(UWorld* World);
 	UFUNCTION() void HandleTargetEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
 	UFUNCTION() void HandleCameraSourceEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);

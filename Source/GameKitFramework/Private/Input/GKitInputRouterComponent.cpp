@@ -363,6 +363,7 @@ void UGKitInputRouterComponent::ReconcileMappingContexts(
 	const FGKitUIFlowPolicy& Policy,
 	const bool bHasActiveFlowEntry)
 {
+	const bool bOldCameraInputAvailable = bCameraInputAvailable;
 	UEnhancedInputLocalPlayerSubsystem* InputSubsystem = CachedInputSubsystem.Get();
 	if (!InputSubsystem)
 	{
@@ -389,6 +390,14 @@ void UGKitInputRouterComponent::ReconcileMappingContexts(
 	bCameraInputAvailable = !bCameraBlocksGameplay
 		&& !bCinematicBlocksGameplay
 		&& (bGameplayAvailable || (Phase == EGKitApplicationPhase::Loading && Policy.InputMode != EGKitUIFlowInputMode::UIOnly));
+	if (bOldCameraInputAvailable != bCameraInputAvailable)
+	{
+		UE_LOG(LogGKitInputRouter, Log,
+			TEXT("[CameraAvailabilityChanged][Frame=%llu] Controller=%s Phase=%d Available=%d GameplayAvailable=%d Inspect=%d Cinematic=%d CameraBlockOwners=%d UIInputMode=%d"),
+			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(GetLocalPlayerController()), static_cast<int32>(Phase),
+			bCameraInputAvailable, bGameplayAvailable, bInspectActive, bCinematicBlocksGameplay,
+			CameraInputBlockOwners.Num(), static_cast<int32>(Policy.InputMode));
+	}
 
 	TMap<UInputMappingContext*, int32> DesiredContexts;
 	const auto AddDesiredContext = [&DesiredContexts](UInputMappingContext* Context, const int32 Priority, const TCHAR* ContextLabel)
@@ -511,6 +520,8 @@ void UGKitInputRouterComponent::RemoveManagedMappingContexts()
 
 void UGKitInputRouterComponent::SetAvailability(const bool bGameplayAvailable, const bool bInteractionAvailable)
 {
+	const bool bOldGameplayAvailable = bGameplayInputAvailable;
+	const bool bOldInteractionAvailable = bWorldInteractionAvailable;
 	if (!bHasPublishedAvailability || bGameplayInputAvailable != bGameplayAvailable)
 	{
 		bGameplayInputAvailable = bGameplayAvailable;
@@ -522,6 +533,17 @@ void UGKitInputRouterComponent::SetAvailability(const bool bGameplayAvailable, c
 		OnWorldInteractionAvailabilityChanged.Broadcast(bWorldInteractionAvailable);
 	}
 	bHasPublishedAvailability = true;
+	if (bOldGameplayAvailable != bGameplayAvailable || bOldInteractionAvailable != bInteractionAvailable)
+	{
+		UE_LOG(LogGKitInputRouter, Log,
+			TEXT("[AvailabilityChanged][Frame=%llu] Controller=%s Phase=%d Gameplay=%d Camera=%d WorldInteraction=%d Inspect=%d Cinematic=%d CameraBlockOwners=%d UIInputMode=%d UIBlocksWorld=%d"),
+			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(GetLocalPlayerController()),
+			static_cast<int32>(ApplicationSubsystem.IsValid() ? ApplicationSubsystem->GetApplicationPhase() : EGKitApplicationPhase::Boot),
+			bGameplayInputAvailable, bCameraInputAvailable, bWorldInteractionAvailable, bInspectInputEnabled,
+			bCinematicInputEnabled, CameraInputBlockOwners.Num(),
+			static_cast<int32>(UIFlowSubsystem.IsValid() ? UIFlowSubsystem->GetEffectivePolicy().InputMode : EGKitUIFlowInputMode::GameAndUI),
+			UIFlowSubsystem.IsValid() && UIFlowSubsystem->GetEffectivePolicy().bBlocksWorldInteraction);
+	}
 }
 
 void UGKitInputRouterComponent::ApplyCursorVisibility(
@@ -573,10 +595,27 @@ void UGKitInputRouterComponent::HandleEffectivePolicyChanged(FGKitUIFlowPolicy, 
 	RefreshInputRouting();
 }
 
-void UGKitInputRouterComponent::HandlePossessedPawnChanged(APawn*, APawn*)
+void UGKitInputRouterComponent::HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn)
 {
 	// Context ownership is LocalPlayer-scoped; refreshing after possession keeps the new Pawn in sync without re-adding duplicates.
 	RefreshInputRouting();
+	APlayerController* PlayerController = GetLocalPlayerController();
+	UInputMappingContext* GameplayContext = ActiveInputProfile ? ActiveInputProfile->GameplayMappingContext.LoadSynchronous() : nullptr;
+	UInputMappingContext* UIContext = ActiveInputProfile ? ActiveInputProfile->UIMappingContext.LoadSynchronous() : nullptr;
+	int32 GameplayPriority = INDEX_NONE;
+	int32 UIPriority = INDEX_NONE;
+	const bool bHasGameplayContext = CachedInputSubsystem.IsValid() && GameplayContext
+		&& CachedInputSubsystem->HasMappingContext(GameplayContext, GameplayPriority);
+	const bool bHasUIContext = CachedInputSubsystem.IsValid() && UIContext
+		&& CachedInputSubsystem->HasMappingContext(UIContext, UIPriority);
+	UE_LOG(LogGKitInputRouter, Log,
+		TEXT("[PossessChanged][Frame=%llu] Old=%s New=%s Controller=%s ControllerPawn=%s PCInput=%s/%p Profile=%s GameplayContext=%s(%d,Priority=%d) UIContext=%s(%d,Priority=%d) OwnedContexts=%d CameraInput=%d GameplayInput=%d WorldInteraction=%d"),
+		static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(OldPawn), *GetNameSafe(NewPawn), *GetNameSafe(PlayerController),
+		*GetNameSafe(PlayerController ? PlayerController->GetPawn() : nullptr),
+		*GetNameSafe(PlayerController ? PlayerController->InputComponent : nullptr),
+		static_cast<const void*>(PlayerController ? PlayerController->InputComponent : nullptr), *GetNameSafe(ActiveInputProfile),
+		*GetNameSafe(GameplayContext), bHasGameplayContext, GameplayPriority, *GetNameSafe(UIContext), bHasUIContext, UIPriority,
+		ManagedMappingContexts.Num(), bCameraInputAvailable, bGameplayInputAvailable, bWorldInteractionAvailable);
 }
 
 void UGKitInputRouterComponent::HandleLoadingConfirmAction(const FInputActionValue&)

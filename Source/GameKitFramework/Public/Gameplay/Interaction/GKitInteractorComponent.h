@@ -235,12 +235,15 @@ private:
 	bool bHasExplicitPointerController = false;
 	bool bAwaitingPossessionAfterUnpossess = false;
 	bool bIsRefreshing = false;
+	bool bLogNextInteractionInput = false;
 	uint8 ActiveInputMask = 0;
 	TWeakObjectPtr<AActor> ActiveInputTargets[4];
 
 	void SyncRuntimeSources();
 	void SyncInputBindings();
 	void RemoveInputBindings();
+	UFUNCTION() void HandlePawnRestarted(APawn* Pawn);
+	void LogInteractionInputOnce(const TCHAR* InputName);
 	void SetWorldInteractionAvailable(bool bAvailable);
 	UFUNCTION()
 	void HandleWorldInteractionAvailabilityChanged(bool bAvailable);

@@ -42,8 +42,10 @@ private:
 	TWeakObjectPtr<APawn> OwnerPawn;
 	TWeakObjectPtr<APlayerController> BoundController;
 	TWeakObjectPtr<AGKitCameraDirector> Director;
+	bool bLifecycleBound = false;
 
 	bool ResolveInteractor();
+	void SyncControllerBinding();
 	void BindController(APlayerController* Controller);
 	void UnbindController();
 	void ClearDirector();
@@ -51,6 +53,9 @@ private:
 
 	UFUNCTION()
 	void HandlePawnControllerChanged(APawn* Pawn, AController* OldController, AController* NewController);
+
+	UFUNCTION()
+	void HandlePawnRestarted(APawn* Pawn);
 
 	UFUNCTION()
 	void HandleActiveCameraSourceChanged(AActor* Source, UCameraComponent* Camera, UGKitCameraContextDefinition* Context);

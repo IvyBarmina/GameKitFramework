@@ -34,6 +34,15 @@ void UGKitCameraInteractorTraceSyncComponent::BeginPlay()
 		UE_LOG(LogGKitCameraInteractorTraceSync, Warning, TEXT("%s camera trace sync must be attached to a Pawn."), *GetNameSafe(GetOwner()));
 		return;
 	}
+	TArray<UGKitCameraInteractorTraceSyncComponent*> TraceSyncs;
+	OwnerPawn->GetComponents<UGKitCameraInteractorTraceSyncComponent>(TraceSyncs);
+	if (TraceSyncs.Num() != 1)
+	{
+		UE_LOG(LogGKitCameraInteractorTraceSync, Error,
+			TEXT("%s has %d Camera Interactor Trace Sync components; exactly one may own its Interactor's camera trace binding."),
+			*GetNameSafe(OwnerPawn.Get()), TraceSyncs.Num());
+		return;
+	}
 
 	if (!ResolveInteractor()) return;
 	if (UGKitInteractorComponent* ResolvedInteractor = Interactor.Get())
@@ -43,14 +52,17 @@ void UGKitCameraInteractorTraceSyncComponent::BeginPlay()
 	}
 
 	OwnerPawn->ReceiveControllerChangedDelegate.AddUniqueDynamic(this, &ThisClass::HandlePawnControllerChanged);
-	BindController(Cast<APlayerController>(OwnerPawn->GetController()));
+	OwnerPawn->ReceiveRestartedDelegate.AddUniqueDynamic(this, &ThisClass::HandlePawnRestarted);
+	bLifecycleBound = true;
+	SyncControllerBinding();
 }
 
 void UGKitCameraInteractorTraceSyncComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	if (APawn* Pawn = OwnerPawn.Get())
+	if (APawn* Pawn = OwnerPawn.Get(); IsValid(Pawn) && bLifecycleBound)
 	{
 		Pawn->ReceiveControllerChangedDelegate.RemoveDynamic(this, &ThisClass::HandlePawnControllerChanged);
+		Pawn->ReceiveRestartedDelegate.RemoveDynamic(this, &ThisClass::HandlePawnRestarted);
 	}
 	if (UGKitInteractorComponent* ResolvedInteractor = Interactor.Get())
 	{
@@ -58,7 +70,8 @@ void UGKitCameraInteractorTraceSyncComponent::EndPlay(const EEndPlayReason::Type
 			this, &ThisClass::HandleInteractorTraceConfigurationChanged);
 	}
 	UnbindController();
-	RestoreTraceSource();
+	if (bLifecycleBound) RestoreTraceSource();
+	bLifecycleBound = false;
 	OwnerPawn.Reset();
 	Interactor.Reset();
 	Super::EndPlay(EndPlayReason);
@@ -142,19 +155,70 @@ void UGKitCameraInteractorTraceSyncComponent::RestoreTraceSource()
 void UGKitCameraInteractorTraceSyncComponent::HandlePawnControllerChanged(APawn* Pawn, AController*, AController* NewController)
 {
 	if (Pawn != OwnerPawn.Get()) return;
-	if (UGKitInteractorComponent* ResolvedInteractor = Interactor.Get())
+	UE_LOG(LogGKitCameraInteractorTraceSync, Log,
+		TEXT("[ControllerChanged][Frame=%llu] Pawn=%s NewController=%s BoundController=%s LifecycleBound=%d"),
+		static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(Pawn), *GetNameSafe(NewController),
+		*GetNameSafe(BoundController.Get()), bLifecycleBound);
+	SyncControllerBinding();
+}
+
+void UGKitCameraInteractorTraceSyncComponent::HandlePawnRestarted(APawn* Pawn)
+{
+	if (Pawn == OwnerPawn.Get())
 	{
-		ResolvedInteractor->ClearViewpointProvider();
+		UE_LOG(LogGKitCameraInteractorTraceSync, Log,
+			TEXT("[PawnRestarted][BeforeSync][Frame=%llu] Pawn=%s Controller=%s Director=%s Interactor=%s Trace=%s"),
+			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(Pawn), *GetNameSafe(Pawn->GetController()),
+			*GetNameSafe(Director.Get()), *GetNameSafe(Interactor.Get()),
+			*GetNameSafe(Interactor.IsValid() ? Interactor->GetTraceSourceComponent() : nullptr));
+		// Re-apply after PawnClientRestart and the final input component setup, even if the
+		// controller/source pointers are unchanged from the previous possession.
+		SyncControllerBinding();
+		UE_LOG(LogGKitCameraInteractorTraceSync, Log,
+			TEXT("[PawnRestarted][AfterSync][Frame=%llu] Pawn=%s Controller=%s Director=%s Source=%s Camera=%s Interactor=%s Trace=%s"),
+			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(Pawn), *GetNameSafe(Pawn->GetController()),
+			*GetNameSafe(Director.Get()), *GetNameSafe(Director.IsValid() ? Director->GetActiveCameraSource() : nullptr),
+			*GetNameSafe(Director.IsValid() ? Director->GetActiveCameraComponent() : nullptr), *GetNameSafe(Interactor.Get()),
+			*GetNameSafe(Interactor.IsValid() ? Interactor->GetTraceSourceComponent() : nullptr));
 	}
-	UnbindController();
-	RestoreTraceSource();
-	BindController(Cast<APlayerController>(NewController));
+}
+
+void UGKitCameraInteractorTraceSyncComponent::SyncControllerBinding()
+{
+	APawn* Pawn = OwnerPawn.Get();
+	APlayerController* DesiredController = IsValid(Pawn)
+		? Cast<APlayerController>(Pawn->GetController())
+		: nullptr;
+	if (!IsValid(DesiredController) || !DesiredController->IsLocalController())
+	{
+		UnbindController();
+		RestoreTraceSource();
+		return;
+	}
+
+	if (BoundController.Get() != DesiredController || !IsValid(Director.Get()))
+	{
+		UnbindController();
+		RestoreTraceSource();
+		BindController(DesiredController);
+		return;
+	}
+
+	if (AGKitCameraDirector* CameraDirector = Director.Get())
+	{
+		HandleActiveCameraSourceChanged(CameraDirector->GetActiveCameraSource(),
+			CameraDirector->GetActiveCameraComponent(), CameraDirector->GetActiveCameraContext());
+	}
 }
 
 void UGKitCameraInteractorTraceSyncComponent::HandleActiveCameraSourceChanged(AActor* Source, UCameraComponent* Camera, UGKitCameraContextDefinition*)
 {
 	UGKitInteractorComponent* ResolvedInteractor = Interactor.Get();
 	if (!IsValid(ResolvedInteractor)) return;
+	UE_LOG(LogGKitCameraInteractorTraceSync, Log,
+		TEXT("[CameraSourceChanged][Frame=%llu] Pawn=%s Source=%s Camera=%s TraceMode=%d FinalViewpoint=%d"),
+		static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(OwnerPawn.Get()), *GetNameSafe(Source),
+		*GetNameSafe(Camera), static_cast<int32>(ResolvedInteractor->GetTraceSource()), bUseFinalPlayerViewpoint);
 
 	const bool bUsesSceneTrace = ResolvedInteractor->GetTraceSource() == EGKitInteractionTraceSource::SceneComponent;
 	if (bUsesSceneTrace && IsValid(Camera) && Camera->GetOwner() == Source)
@@ -175,6 +239,11 @@ void UGKitCameraInteractorTraceSyncComponent::HandleActiveCameraSourceChanged(AA
 	{
 		ResolvedInteractor->ClearViewpointProvider();
 	}
+	UE_LOG(LogGKitCameraInteractorTraceSync, Log,
+		TEXT("[CameraSourceApplied][Frame=%llu] Pawn=%s Source=%s Camera=%s Interactor=%s TraceMode=%d TraceComponent=%s FinalViewpointRequested=%d"),
+		static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(OwnerPawn.Get()), *GetNameSafe(Source), *GetNameSafe(Camera),
+		*GetNameSafe(ResolvedInteractor), static_cast<int32>(ResolvedInteractor->GetTraceSource()),
+		*GetNameSafe(ResolvedInteractor->GetTraceSourceComponent()), bUseFinalPlayerViewpoint && bUsesSceneTrace);
 }
 
 void UGKitCameraInteractorTraceSyncComponent::HandleInteractorTraceConfigurationChanged()

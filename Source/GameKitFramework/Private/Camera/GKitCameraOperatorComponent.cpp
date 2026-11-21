@@ -94,6 +94,7 @@ UGKitCameraOperatorComponent::UGKitCameraOperatorComponent()
 	Isometric.Control.bOverride = true;
 	Isometric.Control.InputRouting = EGKitCameraInputRouting::None;
 	Isometric.Control.PawnRotationPolicyId = TEXT("Independent");
+	Isometric.Control.ControlRotationSyncPolicy = EGKitCameraControlRotationSyncPolicy::Preserve;
 	Profiles.Add(Isometric);
 
 	FGKitCameraOperatorProfile Armed;
@@ -127,6 +128,7 @@ UGKitCameraOperatorComponent::UGKitCameraOperatorComponent()
 	LookAt.Camera.CameraAimDampingSpeed = 10.0f;
 	LookAt.Control.bOverride = true;
 	LookAt.Control.InputRouting = EGKitCameraInputRouting::None;
+	LookAt.Control.ControlRotationSyncPolicy = EGKitCameraControlRotationSyncPolicy::Preserve;
 	Profiles.Add(LookAt);
 
 	FGKitCameraPawnRotationPolicy Independent;
@@ -210,6 +212,7 @@ void UGKitCameraOperatorComponent::CaptureAuthoredState()
 	RigDefaults.AnchorTracking = AnchorDefaults->TrackingSettings;
 	RigDefaults.AimTracking = AimDefaults->TrackingSettings;
 	RigDefaults.ArmRotationMode = BoomDefaults->ArmRotationMode;
+	RigDefaults.BoomRelativeRotation = BoomDefaults->GetRelativeRotation();
 	RigDefaults.ArmLength = BoomDefaults->TargetArmLength;
 	RigDefaults.MinimumArmLength = BoomDefaults->MinimumArmLength;
 	RigDefaults.MaximumArmLength = BoomDefaults->MaximumArmLength;
@@ -237,6 +240,7 @@ void UGKitCameraOperatorComponent::CaptureAuthoredState()
 	RigDefaults.CameraAimDampingSpeed = DefaultCameraAimDampingSpeed;
 	RigDefaults.bPreserveAimRoll = bDefaultPreserveAimRoll;
 	RigDefaults.InputRouting = DefaultInputRouting;
+	RigDefaults.ControlRotationSyncPolicy = DefaultControlRotationSyncPolicy;
 	RigDefaults.PawnRotationInterpolationSpeed = DefaultPawnRotationInterpolationSpeed;
 	if (const FGKitCameraPawnRotationPolicy* DefaultPolicy = FindPawnRotationPolicy(DefaultPawnRotationPolicyId))
 		RigDefaults.PawnRotationPolicy = *DefaultPolicy;
@@ -345,6 +349,8 @@ FGKitCameraOperatorSettings UGKitCameraOperatorComponent::ResolveProfile(const F
 		{
 			const FGKitCameraSpringArmOverride& Arm = Profile.SpringArm;
 			Result.ArmRotationMode = Arm.RotationMode;
+			if (Arm.RotationMode == EGKitArmRotationMode::Inherit && Arm.bOverrideRelativeRotation)
+				Result.BoomRelativeRotation = Arm.RelativeRotation.GetNormalized();
 			Result.ArmLength = Arm.ArmLength;
 			Result.MinimumArmLength = Arm.MinimumArmLength;
 			Result.MaximumArmLength = Arm.MaximumArmLength;
@@ -410,6 +416,7 @@ FGKitCameraOperatorSettings UGKitCameraOperatorComponent::ResolveProfile(const F
 		if (Profile.Control.bEnabled)
 		{
 			Result.InputRouting = Profile.Control.InputRouting;
+			Result.ControlRotationSyncPolicy = Profile.Control.ControlRotationSyncPolicy;
 			if (const FGKitCameraPawnRotationPolicy* Policy = FindPawnRotationPolicy(Profile.Control.PawnRotationPolicyId))
 			{
 				Result.PawnRotationPolicy = *Policy;
@@ -449,6 +456,11 @@ bool UGKitCameraOperatorComponent::SetActiveProfile(const FName ModeId, const fl
 	bCameraRestoreInProgress = TransitionStartSettings.AimMode != EGKitCameraAimMode::Inherit
 		&& TargetSettings.AimMode == EGKitCameraAimMode::Inherit;
 	if (bArmRestoreInProgress && SpringArm.IsValid()) CurrentOrbitRotation = SpringArm->GetSocketRotation(USpringArmComponent::SocketName);
+	else if (TransitionStartSettings.ArmRotationMode == EGKitArmRotationMode::Inherit
+		&& TargetSettings.ArmRotationMode == EGKitArmRotationMode::Override && SpringArm.IsValid())
+	{
+		CurrentOrbitRotation = SpringArm->GetSocketRotation(USpringArmComponent::SocketName);
+	}
 	if (bCameraRestoreInProgress && Camera.IsValid()) CameraAimTransitionStart = Camera->GetComponentRotation();
 	if (TargetSettings.AimMode == EGKitCameraAimMode::Controlled
 		&& TransitionStartSettings.AimMode != EGKitCameraAimMode::Controlled)
@@ -467,6 +479,8 @@ FGKitCameraOperatorSettings UGKitCameraOperatorComponent::BlendSettings(
 	FGKitCameraOperatorSettings R = Alpha < 1.0f ? A : B;
 	R.AnchorTracking = BlendTracking(A.AnchorTracking, B.AnchorTracking, Alpha);
 	R.AimTracking = BlendTracking(A.AimTracking, B.AimTracking, Alpha);
+	R.BoomRelativeRotation = FQuat::Slerp(A.BoomRelativeRotation.Quaternion(), B.BoomRelativeRotation.Quaternion(), Alpha)
+		.Rotator().GetNormalized();
 	R.ArmLength = BlendFloat(A.ArmLength, B.ArmLength, Alpha);
 	R.MinimumArmLength = BlendFloat(A.MinimumArmLength, B.MinimumArmLength, Alpha);
 	R.MaximumArmLength = BlendFloat(A.MaximumArmLength, B.MaximumArmLength, Alpha);
@@ -501,6 +515,7 @@ FGKitCameraOperatorSettings UGKitCameraOperatorComponent::BlendSettings(
 	R.ArmRotationMode = Alpha < 1.0f ? A.ArmRotationMode : B.ArmRotationMode;
 	R.AimMode = B.AimMode;
 	R.InputRouting = B.InputRouting;
+	R.ControlRotationSyncPolicy = B.ControlRotationSyncPolicy;
 	R.PawnRotationPolicy = Alpha < 1.0f ? A.PawnRotationPolicy : B.PawnRotationPolicy;
 	return R;
 }
@@ -535,7 +550,9 @@ void UGKitCameraOperatorComponent::ApplyProfile(const float DeltaTime, const boo
 			SpringArm->bInheritPitch = bAuthoredBoomInheritPitch;
 			SpringArm->bInheritYaw = bAuthoredBoomInheritYaw;
 			SpringArm->bInheritRoll = bAuthoredBoomInheritRoll;
-			SpringArm->SetRelativeTransform(AuthoredBoomRelativeTransform);
+			FTransform RestoredBoomTransform = AuthoredBoomRelativeTransform;
+			RestoredBoomTransform.SetRotation(CurrentSettings.BoomRelativeRotation.Quaternion());
+			SpringArm->SetRelativeTransform(RestoredBoomTransform);
 			bArmRestoreInProgress = false;
 		}
 		bCameraRestoreInProgress = false;
@@ -592,7 +609,7 @@ void UGKitCameraOperatorComponent::ApplyTrackingAndBoom(const float DeltaTime, c
 		SpringArm->bInheritRoll = true;
 		if (bArmRestoreInProgress)
 		{
-			const FQuat DesiredRotation = (AnchorTransform.GetRotation() * AuthoredBoomRelativeTransform.GetRotation()).GetNormalized();
+			const FQuat DesiredRotation = (AnchorTransform.GetRotation() * CurrentSettings.BoomRelativeRotation.Quaternion()).GetNormalized();
 			const float Alpha = ProfileBlendTime > 0.0f ? FMath::Clamp(ProfileBlendElapsed / ProfileBlendTime, 0.0f, 1.0f) : 1.0f;
 			const FQuat BlendedWorldRotation = FQuat::Slerp(CurrentOrbitRotation.Quaternion(), DesiredRotation,
 				FMath::SmoothStep(0.0f, 1.0f, Alpha));
@@ -613,6 +630,9 @@ void UGKitCameraOperatorComponent::ApplyTrackingAndBoom(const float DeltaTime, c
 		SpringArm->bInheritPitch = bAuthoredBoomInheritPitch;
 		SpringArm->bInheritYaw = bAuthoredBoomInheritYaw;
 		SpringArm->bInheritRoll = bAuthoredBoomInheritRoll;
+		const FRotator DesiredRelativeRotation = CurrentSettings.BoomRelativeRotation.GetNormalized();
+		if (!SpringArm->GetRelativeRotation().Equals(DesiredRelativeRotation, 0.01f))
+			SpringArm->SetRelativeRotation(DesiredRelativeRotation);
 	}
 
 	if (CurrentSettings.bSpringArmEnabled)
@@ -779,6 +799,42 @@ FGKitCameraPawnRotationPolicy UGKitCameraOperatorComponent::GetPawnRotationPolic
 bool UGKitCameraOperatorComponent::IsControlPolicyEnabled() const
 {
 	return CurrentSettings.bControlEnabled;
+}
+
+EGKitCameraControlPolicy UGKitCameraOperatorComponent::GetRequestedPawnRotationIntent() const
+{
+	const FGKitCameraPawnRotationPolicy Policy = GetRequestedPawnRotationPolicy();
+	if (Policy.bUseControllerRotationYaw || Policy.bUseControllerDesiredRotation)
+	{
+		return EGKitCameraControlPolicy::CameraFacing;
+	}
+	return Policy.bOrientRotationToMovement
+		? EGKitCameraControlPolicy::MovementOriented
+		: EGKitCameraControlPolicy::FreeLook;
+}
+
+FGKitCameraPawnRotationPolicy UGKitCameraOperatorComponent::GetRequestedPawnRotationPolicy() const
+{
+	return bProfileInitialized ? TargetSettings.PawnRotationPolicy : CurrentSettings.PawnRotationPolicy;
+}
+
+float UGKitCameraOperatorComponent::GetRequestedPawnRotationInterpolationSpeed() const
+{
+	return bProfileInitialized ? TargetSettings.PawnRotationInterpolationSpeed : CurrentSettings.PawnRotationInterpolationSpeed;
+}
+
+bool UGKitCameraOperatorComponent::IsRequestedControlPolicyEnabled() const
+{
+	return bProfileInitialized ? TargetSettings.bControlEnabled : CurrentSettings.bControlEnabled;
+}
+
+EGKitCameraControlRotationSyncPolicy UGKitCameraOperatorComponent::GetControlRotationSyncPolicy() const
+{
+	if (!bProfileInitialized) return DefaultControlRotationSyncPolicy;
+	// Ownership is discrete: the newly requested mode takes control immediately, while its camera settings blend.
+	return TargetSettings.bControlEnabled
+		? TargetSettings.ControlRotationSyncPolicy
+		: EGKitCameraControlRotationSyncPolicy::Preserve;
 }
 
 FRotator UGKitCameraOperatorComponent::GetViewRotation() const

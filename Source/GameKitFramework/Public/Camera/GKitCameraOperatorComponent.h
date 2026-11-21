@@ -33,6 +33,9 @@ public:
 	UFUNCTION(BlueprintPure, Category="GKit|Camera|Operator")
 	EGKitCameraControlPolicy GetPawnRotationIntent() const;
 
+	/** Logical view rotation sync policy selected by the active mode (or rig default before initialization). */
+	EGKitCameraControlRotationSyncPolicy GetControlRotationSyncPolicy() const;
+
 	UFUNCTION(BlueprintPure, Category="GKit|Camera|Operator")
 	FGKitCameraPawnRotationPolicy GetPawnRotationPolicy() const;
 
@@ -41,6 +44,12 @@ public:
 
 	UFUNCTION(BlueprintPure, Category="GKit|Camera|Operator")
 	bool IsControlPolicyEnabled() const;
+
+	/** Requested policy takes effect immediately while camera framing profiles blend. */
+	EGKitCameraControlPolicy GetRequestedPawnRotationIntent() const;
+	FGKitCameraPawnRotationPolicy GetRequestedPawnRotationPolicy() const;
+	float GetRequestedPawnRotationInterpolationSpeed() const;
+	bool IsRequestedControlPolicyEnabled() const;
 
 	UFUNCTION(BlueprintPure, Category="GKit|Camera|Operator")
 	TArray<FName> GetAvailableModeIds() const;
@@ -112,6 +121,8 @@ public:
 	bool bDefaultUseAimTarget = true;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit Camera|Modes", meta=(DisplayName="Default Input Routing"))
 	EGKitCameraInputRouting DefaultInputRouting = EGKitCameraInputRouting::SpringArm;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit Camera|Modes", meta=(DisplayName="Default Control Rotation Sync Policy", ToolTip="Camera Look writes the Operator's logical view rotation to the owning PlayerController. Preserve leaves Controller ControlRotation unchanged."))
+	EGKitCameraControlRotationSyncPolicy DefaultControlRotationSyncPolicy = EGKitCameraControlRotationSyncPolicy::CameraLook;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit Camera|Modes", meta=(GetOptions="GetAvailablePawnRotationPolicyOptions", DisplayName="Default Pawn Rotation Policy", ToolTip="Select a policy authored in Pawn Rotation Policies below."))
 	FName DefaultPawnRotationPolicyId = TEXT("Independent");
 	/** Kept under the original serialized property name for existing rig Blueprint defaults. */

@@ -13,6 +13,8 @@
 #include "Input/GKitInputRouterComponent.h"
 #include "TimerManager.h"
 
+DEFINE_LOG_CATEGORY_STATIC(LogGKitInteractor, Log, All);
+
 namespace
 {
 bool IsComponentReferenceSet(const FComponentReference& Reference)
@@ -72,6 +74,10 @@ UGKitInteractorComponent::UGKitInteractorComponent()
 void UGKitInteractorComponent::BeginPlay()
 {
 	Super::BeginPlay();
+	if (APawn* Pawn = Cast<APawn>(GetOwner()))
+	{
+		Pawn->ReceiveRestartedDelegate.AddUniqueDynamic(this, &ThisClass::HandlePawnRestarted);
+	}
 	ActiveContext = IsValid(InteractorProfile)
 		? ResolveInteractorContext(InteractorProfile->Context, Context)
 		: Context;
@@ -82,6 +88,10 @@ void UGKitInteractorComponent::BeginPlay()
 
 void UGKitInteractorComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (APawn* Pawn = Cast<APawn>(GetOwner()))
+	{
+		Pawn->ReceiveRestartedDelegate.RemoveDynamic(this, &ThisClass::HandlePawnRestarted);
+	}
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(RefreshTimer);
@@ -318,15 +328,55 @@ void UGKitInteractorComponent::SyncInputBindings()
 	BindLane(DesiredProfile->CursorSecondaryAction.LoadSynchronous(), ETriggerEvent::Canceled, &ThisClass::HandleCursorSecondaryEnded);
 	BoundInputComponent = DesiredInput;
 	BoundInputProfile = DesiredProfile;
+	UE_LOG(LogGKitInteractor, Log,
+		TEXT("[InputBindings][Frame=%llu] Pawn=%s Input=%s/%p Profile=%s Router=%s WorldInteraction=%d Bindings=%d"),
+		static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(Pawn), *GetNameSafe(DesiredInput), static_cast<const void*>(DesiredInput),
+		*GetNameSafe(DesiredProfile), *GetNameSafe(InputRouter.Get()),
+		!InputRouter.IsValid() || InputRouter->IsWorldInteractionAvailable(), InputBindingHandles.Num());
 }
 
-void UGKitInteractorComponent::HandlePrimaryStarted() { PressPrimary(); }
+void UGKitInteractorComponent::HandlePawnRestarted(APawn* Pawn)
+{
+	if (Pawn == GetOwner())
+	{
+		bLogNextInteractionInput = true;
+		// PawnClientRestart creates/rebinds InputComponent after same-Pawn Possess. Re-resolve now
+		// rather than waiting for the periodic targeting refresh to notice the replacement.
+		RefreshNow();
+		UE_LOG(LogGKitInteractor, Log,
+			TEXT("[PawnRestarted][Frame=%llu] Pawn=%s Input=%s/%p BoundInput=%s/%p Profile=%s Bindings=%d Router=%s WorldInteraction=%d Enabled=%d TraceEnabled=%d TraceSource=%d TraceComponent=%s TraceAvailable=%d TraceCandidate=%s TargetingCandidate=%s Focus=%s Current=%s ViewpointBound=%d"),
+			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(Pawn), *GetNameSafe(Pawn->InputComponent), static_cast<const void*>(Pawn->InputComponent),
+			*GetNameSafe(BoundInputComponent.Get()), static_cast<const void*>(BoundInputComponent.Get()), *GetNameSafe(BoundInputProfile.Get()),
+			InputBindingHandles.Num(), *GetNameSafe(InputRouter.Get()), !InputRouter.IsValid() || InputRouter->IsWorldInteractionAvailable(),
+			IsInteractionEnabled(), ActiveContext.Trace.bEnabled, static_cast<int32>(ActiveContext.Trace.Source),
+			*GetNameSafe(GetTraceSourceComponent()), IsTraceSourceAvailable(), *GetNameSafe(TraceCandidate.Get()),
+			*GetNameSafe(TargetingCandidate.Get()), *GetNameSafe(FocusedTarget.Get()), *GetNameSafe(CurrentTarget.Get()),
+			TraceViewpointProvider.IsBound());
+	}
+}
+
+void UGKitInteractorComponent::LogInteractionInputOnce(const TCHAR* InputName)
+{
+	if (!bLogNextInteractionInput) return;
+	bLogNextInteractionInput = false;
+	UE_LOG(LogGKitInteractor, Log,
+		TEXT("[%sInput][Frame=%llu] Pawn=%s Input=%s/%p BoundInput=%s/%p Profile=%s Bindings=%d Router=%s WorldInteraction=%d Enabled=%d TraceAvailable=%d TraceComponent=%s Candidate=%s Current=%s"),
+		InputName, static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(GetOwner()),
+		*GetNameSafe(Cast<APawn>(GetOwner()) ? Cast<APawn>(GetOwner())->InputComponent : nullptr),
+		static_cast<const void*>(Cast<APawn>(GetOwner()) ? Cast<APawn>(GetOwner())->InputComponent : nullptr),
+		*GetNameSafe(BoundInputComponent.Get()), static_cast<const void*>(BoundInputComponent.Get()), *GetNameSafe(BoundInputProfile.Get()),
+		InputBindingHandles.Num(), *GetNameSafe(InputRouter.Get()),
+		!InputRouter.IsValid() || InputRouter->IsWorldInteractionAvailable(), IsInteractionEnabled(), IsTraceSourceAvailable(),
+		*GetNameSafe(GetTraceSourceComponent()), *GetNameSafe(TargetingCandidate.Get()), *GetNameSafe(CurrentTarget.Get()));
+}
+
+void UGKitInteractorComponent::HandlePrimaryStarted() { LogInteractionInputOnce(TEXT("Primary")); PressPrimary(); }
 void UGKitInteractorComponent::HandlePrimaryEnded() { ReleasePrimary(); }
-void UGKitInteractorComponent::HandleSecondaryStarted() { PressSecondary(); }
+void UGKitInteractorComponent::HandleSecondaryStarted() { LogInteractionInputOnce(TEXT("Secondary")); PressSecondary(); }
 void UGKitInteractorComponent::HandleSecondaryEnded() { ReleaseSecondary(); }
-void UGKitInteractorComponent::HandleCursorPrimaryStarted() { PressCursorPrimary(); }
+void UGKitInteractorComponent::HandleCursorPrimaryStarted() { LogInteractionInputOnce(TEXT("CursorPrimary")); PressCursorPrimary(); }
 void UGKitInteractorComponent::HandleCursorPrimaryEnded() { ReleaseCursorPrimary(); }
-void UGKitInteractorComponent::HandleCursorSecondaryStarted() { PressCursorSecondary(); }
+void UGKitInteractorComponent::HandleCursorSecondaryStarted() { LogInteractionInputOnce(TEXT("CursorSecondary")); PressCursorSecondary(); }
 void UGKitInteractorComponent::HandleCursorSecondaryEnded() { ReleaseCursorSecondary(); }
 
 void UGKitInteractorComponent::SetWorldInteractionAvailable(const bool bAvailable)
@@ -431,13 +481,17 @@ void UGKitInteractorComponent::ClearTargetingCandidate()
 
 void UGKitInteractorComponent::UpdateTraceTargetingCandidate()
 {
+	AActor* PreviousTraceCandidate = TraceCandidate.Get();
+	AActor* PreviousTargetingCandidate = TargetingCandidate.Get();
+	bool bTraceSourceAvailable = false;
 	if (ActiveContext.Trace.bEnabled)
 	{
 		AActor* Candidate = ResolveTraceActor();
 		TraceCandidate = ResolveInteractableProvider(Candidate) ? Candidate : nullptr;
 		// An available Trace source owns the candidate, including a miss. An unavailable source
 		// leaves the public external targeting seam usable for NPCs and non-pointer controllers.
-		TargetingCandidate = TraceCandidate.IsValid() || IsTraceSourceAvailable()
+		bTraceSourceAvailable = IsTraceSourceAvailable();
+		TargetingCandidate = TraceCandidate.IsValid() || bTraceSourceAvailable
 			? TraceCandidate
 			: ExternalTargetingCandidate;
 	}
@@ -445,6 +499,15 @@ void UGKitInteractorComponent::UpdateTraceTargetingCandidate()
 	{
 		TraceCandidate.Reset();
 		TargetingCandidate = ExternalTargetingCandidate;
+	}
+	if (PreviousTraceCandidate != TraceCandidate.Get() || PreviousTargetingCandidate != TargetingCandidate.Get())
+	{
+		UE_LOG(LogGKitInteractor, Log,
+			TEXT("[TraceTargetChanged][Frame=%llu] Pawn=%s Enabled=%d Source=%d Available=%d Component=%s ViewpointBound=%d TraceCandidate=%s TargetingCandidate=%s ExternalCandidate=%s"),
+			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(GetOwner()), ActiveContext.Trace.bEnabled,
+			static_cast<int32>(ActiveContext.Trace.Source), bTraceSourceAvailable, *GetNameSafe(GetTraceSourceComponent()),
+			TraceViewpointProvider.IsBound(), *GetNameSafe(TraceCandidate.Get()), *GetNameSafe(TargetingCandidate.Get()),
+			*GetNameSafe(ExternalTargetingCandidate.Get()));
 	}
 }
 

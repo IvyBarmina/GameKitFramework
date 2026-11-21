@@ -7,6 +7,7 @@
 #include "GKitCameraSyncComponent.generated.h"
 
 class AActor;
+class ACharacter;
 class AController;
 class AGKitCameraDirector;
 class UCharacterMovementComponent;
@@ -64,9 +65,11 @@ private:
 	UFUNCTION()
 	void HandleCameraControlPolicyChanged(EGKitCameraControlPolicy Policy, FRotator ViewRotation);
 
-	void ApplyCameraControlPolicy(EGKitCameraControlPolicy Policy, FRotator ViewRotation, bool bPolicyActive);
+	void ApplyCameraControlPolicy(EGKitCameraControlPolicy Policy, FRotator ViewRotation);
 	void ApplyPawnRotationPolicy(const FGKitCameraPawnRotationPolicy& Policy, float InterpolationSpeed,
-		FRotator ViewRotation, bool bPolicyActive);
+		bool bPolicyActive);
+	void BroadcastPawnCameraControlPolicy(EGKitCameraControlPolicy Policy, FRotator ViewRotation, bool bPolicyActive);
+	void UpdateCharacterMovementRotationRate(ACharacter* Character, UCharacterMovementComponent* Movement);
 	void RestoreCharacterMovementSettings(bool bForgetCapturedSettings = false);
 
 	TWeakObjectPtr<AGKitCameraDirector> BoundDirector;
@@ -80,4 +83,8 @@ private:
 	FGKitCameraPawnRotationPolicy ActiveRotationPolicy;
 	float ActiveRotationInterpolationSpeed = 8.0f;
 	bool bRotationPolicyActive = false;
+	EGKitCameraControlPolicy LastNotifiedPolicy = EGKitCameraControlPolicy::FreeLook;
+	FRotator LastNotifiedViewRotation = FRotator::ZeroRotator;
+	bool bLastNotifiedPolicyActive = false;
+	bool bHasNotifiedPawnPolicy = false;
 };
