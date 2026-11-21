@@ -305,6 +305,7 @@ private:
 	bool bCinematicActive = false;
 	bool bCinematicHandoffPending = false;
 	bool bCinematicEndAwaitingHandoff = false;
+	bool bBaseCameraHandoffPending = false;
 	bool bCameraReadinessRequested = false;
 	bool bOwnsHiddenGameplayHUD = false;
 	TWeakObjectPtr<UWorld> CameraReadinessWorld;
@@ -317,13 +318,19 @@ private:
 	TMap<FGuid, FName> CameraRequestOperatorModes;
 	TArray<FGuid> CameraRequestOrder;
 	TMap<FString, FGKitSpawnedContextRigCacheEntry> SpawnedContextRigs;
-	TWeakObjectPtr<AActor> PreContextRequestSource;
-	TWeakObjectPtr<UCameraComponent> PreContextRequestCamera;
-	TWeakObjectPtr<AActor> PreContextRequestTarget;
-	EGKitCameraMode PreContextRequestMode = EGKitCameraMode::None;
+	/** Base camera is resolved from the current Pawn independently of temporary Context requests. */
+	TWeakObjectPtr<APawn> BaseCameraPawn;
+	TWeakObjectPtr<AActor> BaseCameraSource;
+	TWeakObjectPtr<AActor> BaseCameraOwnedSource;
+	TWeakObjectPtr<UCameraComponent> BaseCameraComponent;
+	TWeakObjectPtr<AActor> BaseCameraTarget;
+	EGKitCameraMode BaseCameraMode = EGKitCameraMode::None;
 	UPROPERTY(Transient)
-	TObjectPtr<UGKitCameraContextDefinition> PreContextRequestContext = nullptr;
-	FName PreContextOperatorMode = NAME_None;
+	TObjectPtr<UGKitCameraContextDefinition> BaseCameraContext = nullptr;
+	FName BaseCameraOperatorMode = NAME_None;
+	EGKitCameraControlPolicy BaseCameraControlPolicy = EGKitCameraControlPolicy::FreeLook;
+	bool bBaseCameraControlPolicyActive = false;
+	bool bBaseCameraResolved = false;
 	TWeakObjectPtr<UGKitCameraSyncComponent> ActiveCameraSync;
 	TWeakObjectPtr<APawn> CameraSyncPawn;
 	TWeakObjectPtr<APawn> RestartObservedPawn;
@@ -343,7 +350,7 @@ private:
 
 	APlayerController* GetOwningLocalController() const;
 	bool ApplyCameraViewRequest(const FViewTargetTransitionParams* TransitionOverride = nullptr);
-	bool EnsureFollowCamera(AActor* TargetActor);
+	bool EnsureFollowCamera(AActor* TargetActor, bool bUseActiveContext = true);
 	void RetireCustomRigIfReplaced(AActor* NewSource);
 	AGKitTargetCameraActor* GetActiveTargetCamera() const;
 	bool CreateTemporaryCameraView(AActor* TargetActor, const FVector* WorldLocation, float ZoomDistance,
@@ -353,7 +360,14 @@ private:
 	void ClearPresentationPolicy(const FGuid& PolicyOwner, bool bHideHUD);
 	void SyncEnhancedInputBindings();
 	void RemoveEnhancedInputBindings();
-	void SelectStartupCamera(APawn* Pawn);
+	void SelectStartupCamera(APawn* Pawn, bool bAllowDuringPossessionFollowingRequest = false);
+	bool ResolveBaseCamera(APawn* Pawn, bool bAllowLegacyFollowFallback);
+	bool ActivateBaseCamera(const FViewTargetTransitionParams& Transition);
+	void CaptureCurrentViewAsBaseCamera();
+	void ClearBaseCamera();
+	bool HasActiveTemporaryCameraRequest() const;
+	bool IsBaseCameraActivationBlocked() const;
+	bool ApplySafeCameraFallback(const FViewTargetTransitionParams& Transition);
 	void BroadcastCameraControlPolicy();
 	void ApplyControlRotationSync(EGKitCameraControlRotationSyncPolicy Policy, const FRotator& LogicalLookRotation);
 	void SynchronizeControlRotationFromOperator(const UGKitCameraOperatorComponent* Operator);
@@ -370,7 +384,7 @@ private:
 	void ReconcilePendingPossessionChange(bool bControllerTearingDown = false, APawn* DestroyedPawn = nullptr);
 	void HandleConfirmedPossessionLoss(APawn* ReleasedPawn, AActor* PendingSource,
 		bool bPendingSourceTrackedPawn, bool bControllerTearingDown, bool bReleasedPawnDestroyed);
-	void ApplyPossessedPawnChange(APawn* OldPawn, APawn* NewPawn, bool bOldCameraSourceTrackedPawn);
+	void ApplyPossessedPawnChange(APawn* NewPawn);
 	bool HandlePendingPossessionTicker(float DeltaTime);
 	void RefreshActiveCameraEvents(UGKitCameraContextDefinition* Context);
 	bool ApplyContextSelection(UGKitCameraContextDefinition* Context, AActor* Source, UCameraComponent* Camera,
@@ -391,6 +405,7 @@ private:
 	UFUNCTION() void HandlePendingPossessionControllerEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
 	UFUNCTION() void HandleWorldReadinessRequested(UWorld* World);
 	UFUNCTION() void HandleTargetEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
+	UFUNCTION() void HandleBaseCameraTargetEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
 	UFUNCTION() void HandleCameraSourceEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
 	UFUNCTION() void HandleCinematicFinished();
 	UFUNCTION() void HandleCinematicStopped();

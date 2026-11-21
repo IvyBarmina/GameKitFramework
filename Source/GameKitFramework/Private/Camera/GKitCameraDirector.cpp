@@ -395,8 +395,10 @@ void AGKitCameraDirector::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	{
 		Controller->OnPossessedPawnChanged.RemoveDynamic(this, &ThisClass::HandlePossessedPawnChanged);
 	}
+	AActor* BaseOwnedSourceForCleanup = BaseCameraOwnedSource.Get();
 	BindPossessedPawnRestart(nullptr);
 	SyncCameraSync(nullptr);
+	ClearBaseCamera();
 	if (AActor* Target = CameraViewTarget.Get())
 	{
 		Target->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleTargetEndPlay);
@@ -469,6 +471,16 @@ void AGKitCameraDirector::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	for (const TWeakObjectPtr<AActor>& RigRef : SpawnedRigsToDestroy)
 	{
 		if (AActor* Rig = RigRef.Get(); IsValid(Rig) && Rig->GetOwner() == GetOwningLocalController()) Rig->Destroy();
+	}
+	if (AActor* BaseSource = BaseOwnedSourceForCleanup; IsValid(BaseSource)
+		&& BaseSource->GetOwner() == GetOwningLocalController()
+		&& (!Cast<AGKitTargetCameraActor>(BaseSource)
+			|| !OwnedCameras.Contains(Cast<AGKitTargetCameraActor>(BaseSource)))
+		&& !SpawnedRigsToDestroy.Contains(TWeakObjectPtr<AActor>(BaseSource))
+		&& !RetiringContextRigs.Contains(BaseSource)
+		&& !RetiringCustomRigCameras.Contains(Cast<AGKitTargetCameraActor>(BaseSource)))
+	{
+		BaseSource->Destroy();
 	}
 	Super::EndPlay(EndPlayReason);
 }
@@ -611,7 +623,7 @@ bool AGKitCameraDirector::SetSceneCameraWithTransition(UCameraComponent* Camera,
 	return ApplyCameraViewRequest(&Transition);
 }
 
-bool AGKitCameraDirector::EnsureFollowCamera(AActor* TargetActor)
+bool AGKitCameraDirector::EnsureFollowCamera(AActor* TargetActor, const bool bUseActiveContext)
 {
 	APlayerController* Controller = GetOwningLocalController();
 	if (!Controller || !IsValid(TargetActor) || TargetActor->GetWorld() != GetWorld()) return false;
@@ -619,23 +631,26 @@ bool AGKitCameraDirector::EnsureFollowCamera(AActor* TargetActor)
 	{
 		UClass* CameraClass = AGKitTargetCameraActor::StaticClass();
 		bool bAmbiguous = false;
-		if (UGKitCameraContextDefinition* Definition = FindContext(ActiveContext.Get(), bAmbiguous); Definition && !bAmbiguous)
+		if (bUseActiveContext)
 		{
-			const bool bContextCreatesRig = Definition->RigInitialization == EGKitCameraRigInitialization::AlwaysCreateNew
-				|| (Definition->RigInitialization == EGKitCameraRigInitialization::UseExplicitElseFallback
-					&& Definition->Fallback == EGKitCameraFallbackPolicy::CreateNewRig);
-			if (bContextCreatesRig && Definition->DefaultRigClass
-				&& Definition->DefaultRigClass->IsChildOf(AGKitTargetCameraActor::StaticClass()))
+			if (UGKitCameraContextDefinition* Definition = FindContext(ActiveContext.Get(), bAmbiguous); Definition && !bAmbiguous)
 			{
-				CameraClass = Definition->DefaultRigClass.Get();
-			}
+				const bool bContextCreatesRig = Definition->RigInitialization == EGKitCameraRigInitialization::AlwaysCreateNew
+					|| (Definition->RigInitialization == EGKitCameraRigInitialization::UseExplicitElseFallback
+						&& Definition->Fallback == EGKitCameraFallbackPolicy::CreateNewRig);
+				if (bContextCreatesRig && Definition->DefaultRigClass
+					&& Definition->DefaultRigClass->IsChildOf(AGKitTargetCameraActor::StaticClass()))
+				{
+					CameraClass = Definition->DefaultRigClass.Get();
+				}
 
-			bool bPawnOverrideAmbiguous = false;
-			if (const FGKitPawnCameraContextOverride* PawnOverride = FindPawnContextOverride(Definition, bPawnOverrideAmbiguous);
-				PawnOverride && !bPawnOverrideAmbiguous && PawnOverride->RigClassOverride
-				&& PawnOverride->RigClassOverride->IsChildOf(AGKitTargetCameraActor::StaticClass()))
-			{
-				CameraClass = PawnOverride->RigClassOverride.Get();
+				bool bPawnOverrideAmbiguous = false;
+				if (const FGKitPawnCameraContextOverride* PawnOverride = FindPawnContextOverride(Definition, bPawnOverrideAmbiguous);
+					PawnOverride && !bPawnOverrideAmbiguous && PawnOverride->RigClassOverride
+					&& PawnOverride->RigClassOverride->IsChildOf(AGKitTargetCameraActor::StaticClass()))
+				{
+					CameraClass = PawnOverride->RigClassOverride.Get();
+				}
 			}
 		}
 		const AGKitTargetCameraActor* Defaults = CameraClass->GetDefaultObject<AGKitTargetCameraActor>();
@@ -1066,7 +1081,7 @@ bool AGKitCameraDirector::IsContextRigInUse(const AActor* Rig) const
 	if (!IsValid(Rig)) return false;
 	if (Rig == ViewTarget.Target || Rig == PendingViewTarget.Target || Rig == ExpectedViewTarget.Get()
 		|| Rig == GetViewTarget() || Rig == GetActiveCameraSource() || Rig == ActiveContextSource.Get()
-		|| Rig == PreContextRequestSource.Get() || Rig == AppliedViewTarget.Get()) return true;
+		|| Rig == BaseCameraSource.Get() || Rig == AppliedViewTarget.Get()) return true;
 	if (RetiringContextRigs.Contains(const_cast<AActor*>(Rig))) return true;
 	for (const AGKitTargetCameraActor* RetiringCamera : RetiringCustomRigCameras)
 	{
@@ -1146,7 +1161,7 @@ void AGKitCameraDirector::PruneSpawnedContextRigCache()
 void AGKitCameraDirector::RetireActiveContextRigIfNeeded(AActor* NewSource)
 {
 	AActor* CurrentRig = GetActiveCameraSource();
-	if (!IsValid(CurrentRig) || CurrentRig == NewSource || CurrentRig == ThirdPersonCamera
+	if (!IsValid(CurrentRig) || CurrentRig == NewSource || CurrentRig == BaseCameraSource.Get()
 		|| CurrentRig->GetOwner() != GetOwningLocalController() || IsContextRigCached(CurrentRig)) return;
 	for (const FGuid& Handle : CameraRequestOrder)
 	{
@@ -1159,14 +1174,17 @@ void AGKitCameraDirector::RetireActiveContextRigIfNeeded(AActor* NewSource)
 void AGKitCameraDirector::RetireReleasedContextRigIfNeeded(AActor* ReleasedSource)
 {
 	AActor* ReleasedRig = ReleasedSource;
-	if (!IsValid(ReleasedRig) || ReleasedRig == GetActiveCameraSource() || ReleasedRig == ThirdPersonCamera
+	if (!IsValid(ReleasedRig) || ReleasedRig == GetActiveCameraSource() || ReleasedRig == BaseCameraSource.Get()
 		|| ReleasedRig->GetOwner() != GetOwningLocalController() || IsContextRigCached(ReleasedRig)) return;
 	for (const FGuid& Handle : CameraRequestOrder)
 	{
 		const FGKitCameraRequestRecord* Entry = CameraRequestSources.Find(Handle);
 		if (Entry && Entry->Source.Get() == ReleasedRig) return;
 	}
-	RetiringContextRigs.AddUnique(ReleasedRig);
+	if (AGKitTargetCameraActor* TargetRig = Cast<AGKitTargetCameraActor>(ReleasedRig))
+		RetiringCustomRigCameras.AddUnique(TargetRig);
+	else
+		RetiringContextRigs.AddUnique(ReleasedRig);
 }
 
 bool AGKitCameraDirector::ApplyContextSelection(UGKitCameraContextDefinition* Context, AActor* Source, UCameraComponent* Camera,
@@ -1228,6 +1246,12 @@ bool AGKitCameraDirector::ApplyContextSelection(UGKitCameraContextDefinition* Co
 FGuid AGKitCameraDirector::RequestCameraContext(UGKitCameraContextDefinition* Context, const FGKitCameraContextRequestParams& Params)
 {
 	if (!IsValid(Context) || IsExternalCameraControlActive() || bCinematicActive) return FGuid();
+	// Capture an explicitly selected legacy/base source before context initialization can mutate
+	// a reused rig's active profile or tracking target.
+	if (CameraRequestOrder.Num() == 0 && !ActiveFocusHandle.IsValid() && !IsValid(FocusCamera))
+	{
+		CaptureCurrentViewAsBaseCamera();
+	}
 	FViewTargetTransitionParams Transition = GetDefaultViewTransition();
 	if (Context->bOverrideTransition) Transition = Context->MakeTransition();
 	if (Params.bOverrideTransition) Transition = Params.Transition;
@@ -1245,15 +1269,6 @@ FGuid AGKitCameraDirector::RequestCameraContext(UGKitCameraContextDefinition* Co
 	UGKitCameraOperatorComponent* SourceOperator = GetCameraOperator(Source);
 	const FName EffectiveInitialMode = IsValid(SourceOperator) ? SourceOperator->GetActiveProfile() : NAME_None;
 
-	if (CameraRequestOrder.Num() == 0)
-	{
-		PreContextRequestSource = AppliedViewTarget;
-		PreContextRequestCamera = AppliedCameraComponent;
-		PreContextRequestTarget = CameraViewTarget;
-		PreContextRequestMode = CameraViewMode;
-		PreContextRequestContext = ActiveContext;
-		PreContextOperatorMode = GetActiveCameraMode();
-	}
 	const FGuid Handle = FGuid::NewGuid();
 	FGKitCameraRequestRecord RequestRecord;
 	RequestRecord.Context = Context;
@@ -1361,64 +1376,42 @@ bool AGKitCameraDirector::ActivateCameraRequest(const FGuid Handle, const FViewT
 
 bool AGKitCameraDirector::RestoreBaseCameraRequest(const FViewTargetTransitionParams& Transition)
 {
-	AActor* PreviousSource = PreContextRequestSource.Get();
-	const FName PreviousOperatorMode = PreContextOperatorMode;
-	const bool bWasSameSource = GetActiveCameraSource() == PreviousSource;
-	RetireActiveContextRigIfNeeded(PreviousSource);
-	CameraViewTarget = PreContextRequestTarget;
-	ActiveContextSource = PreviousSource;
-	CameraViewMode = PreContextRequestMode;
-	ActiveContext = PreContextRequestContext;
-	SceneCameraSource = CameraViewMode == EGKitCameraMode::Scene ? PreContextRequestCamera.Get() : nullptr;
-	if (AGKitTargetCameraActor* Rig = Cast<AGKitTargetCameraActor>(PreviousSource))
+	if (IsBaseCameraActivationBlocked())
 	{
-		CustomRigCamera = Rig;
-		ThirdPersonCamera = Cast<AGKitThirdPersonCameraActor>(Rig);
-	}
-	else if (CameraViewMode != EGKitCameraMode::CustomRig && CameraViewMode != EGKitCameraMode::ThirdPerson)
-	{
-		CustomRigCamera = nullptr;
-		ThirdPersonCamera = nullptr;
-	}
-	if (UGKitCameraOperatorComponent* Operator = GetCameraOperator(PreviousSource))
-	{
-		bCameraControlPolicyActive = Operator->IsRequestedControlPolicyEnabled();
-		if (bCameraControlPolicyActive) CameraControlPolicy = Operator->GetRequestedPawnRotationIntent();
-	}
-	else if (AGKitThirdPersonCameraActor* LegacyThirdPerson = Cast<AGKitThirdPersonCameraActor>(PreviousSource))
-	{
-		bCameraControlPolicyActive = true;
-		CameraControlPolicy = LegacyThirdPerson->GetThirdPersonStance() == EGKitThirdPersonStance::Lowered
-			? EGKitCameraControlPolicy::MovementOriented : EGKitCameraControlPolicy::CameraFacing;
-	}
-	else bCameraControlPolicyActive = false;
-
-	PreContextRequestSource.Reset();
-	PreContextRequestCamera.Reset();
-	PreContextRequestTarget.Reset();
-	PreContextRequestContext = nullptr;
-	PreContextOperatorMode = NAME_None;
-
-	if (CameraViewMode == EGKitCameraMode::None && IsValid(FollowPawn.Get()))
-	{
-		SelectStartupCamera(FollowPawn.Get());
+		// A focus/cinematic owner still controls the visible view. The base remains ready for its
+		// normal handoff after that owner releases control.
 		return true;
 	}
 
-	const bool bRestored = ApplyCameraViewRequest(&Transition);
-	if (bRestored && !PreviousOperatorMode.IsNone()) SetActiveCameraMode(PreviousOperatorMode,
-		bWasSameSource ? FMath::Max(0.0f, Transition.BlendTime) : 0.0f);
-	if (!bRestored && IsValid(FollowPawn.Get()))
+	APlayerController* Controller = GetOwningLocalController();
+	APawn* CurrentPawn = IsValid(Controller) ? Controller->GetPawn() : nullptr;
+	const bool bBasePawnMatches = !BaseCameraPawn.IsStale() && CurrentPawn == BaseCameraPawn.Get();
+	const bool bBaseSourceValid = bBaseCameraResolved && IsValid(BaseCameraSource.Get())
+		&& IsValid(BaseCameraTarget.Get())
+		&& !BaseCameraComponent.IsStale()
+		&& (!BaseCameraComponent.IsValid() || BaseCameraComponent->GetOwner() == BaseCameraSource.Get());
+	if (IsValid(CurrentPawn) && (!bBasePawnMatches || !bBaseSourceValid))
 	{
-		CameraViewMode = EGKitCameraMode::None;
-		CameraViewTarget.Reset();
-		SceneCameraSource.Reset();
-		CustomRigCamera = nullptr;
-		ThirdPersonCamera = nullptr;
-		SelectStartupCamera(FollowPawn.Get());
-		return true;
+		ResolveBaseCamera(CurrentPawn, true);
 	}
-	return bRestored;
+	else if (!IsValid(CurrentPawn) && (BaseCameraPawn.IsValid() || BaseCameraPawn.IsStale()))
+	{
+		ClearBaseCamera();
+	}
+
+	if (!bBaseCameraResolved || !IsValid(BaseCameraSource.Get()))
+	{
+		ClearBaseCamera();
+		return ApplySafeCameraFallback(Transition);
+	}
+
+	const bool bRestored = ActivateBaseCamera(Transition);
+	if (!bRestored)
+	{
+		ClearBaseCamera();
+		return ApplySafeCameraFallback(Transition);
+	}
+	return true;
 }
 
 bool AGKitCameraDirector::ReleaseCameraRequest(const FGuid Handle)
@@ -2090,7 +2083,32 @@ void AGKitCameraDirector::HandleCinematicStopped()
 	}
 	AppliedViewTarget.Reset();
 	AppliedCameraComponent.Reset();
-	if (!ApplyCameraViewRequest()) FinishCinematicHandoff(false);
+	bool bHandoffApplied = false;
+	if (bBaseCameraHandoffPending)
+	{
+		bBaseCameraHandoffPending = false;
+		APlayerController* Controller = GetOwningLocalController();
+		APawn* CurrentPawn = IsValid(Controller) ? Controller->GetPawn() : nullptr;
+		const bool bBaseMatchesPawn = IsValid(CurrentPawn) && !BaseCameraPawn.IsStale()
+			&& BaseCameraPawn.Get() == CurrentPawn && bBaseCameraResolved
+			&& IsValid(BaseCameraSource.Get()) && IsValid(BaseCameraTarget.Get())
+			&& !BaseCameraComponent.IsStale()
+			&& (!BaseCameraComponent.IsValid() || BaseCameraComponent->GetOwner() == BaseCameraSource.Get());
+		if (IsValid(CurrentPawn) && !bBaseMatchesPawn)
+		{
+			ResolveBaseCamera(CurrentPawn, true);
+		}
+
+		if (bBaseCameraResolved && IsValid(BaseCameraSource.Get()))
+		{
+			bHandoffApplied = ActivateBaseCamera(GetDefaultViewTransition());
+		}
+		if (!bHandoffApplied)
+		{
+			bHandoffApplied = ApplySafeCameraFallback(GetDefaultViewTransition());
+		}
+	}
+	if (!bHandoffApplied && !ApplyCameraViewRequest()) FinishCinematicHandoff(false);
 }
 
 void AGKitCameraDirector::HandleCinematicActorDestroyed(AActor*)
@@ -2215,14 +2233,11 @@ void AGKitCameraDirector::HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewP
 		ReconcilePendingPossessionChange();
 		return;
 	}
-	const bool bOldCameraSourceTrackedPawn = bSceneCameraFromPossessedPawn
-		|| CameraViewTarget.Get() == OldPawn || IsCameraSourceTrackingPawn(GetActiveCameraSource(), OldPawn);
 	ClearPendingPossessionReconciliation();
-	ApplyPossessedPawnChange(OldPawn, NewPawn, bOldCameraSourceTrackedPawn);
+	ApplyPossessedPawnChange(NewPawn);
 }
 
-void AGKitCameraDirector::ApplyPossessedPawnChange(APawn* OldPawn, APawn* NewPawn,
-	const bool bOldCameraSourceTrackedPawn)
+void AGKitCameraDirector::ApplyPossessedPawnChange(APawn* NewPawn)
 {
 	if (IsValid(NewPawn) && NewPawn == FollowPawn.Get())
 	{
@@ -2235,32 +2250,33 @@ void AGKitCameraDirector::ApplyPossessedPawnChange(APawn* OldPawn, APawn* NewPaw
 	FollowPawn = NewPawn;
 	BindPossessedPawnRestart(NewPawn);
 	SyncCameraSync(NewPawn);
-	const bool bWasPawnCamera = CameraViewMode == EGKitCameraMode::Scene && bSceneCameraFromPossessedPawn;
-	const bool bWasCustomPawnRig = (CameraViewMode == EGKitCameraMode::CustomRig || CameraViewMode == EGKitCameraMode::ThirdPerson)
-		&& ((IsValid(CustomRigCamera) && CustomRigCamera->GetTarget() == OldPawn)
-			|| (CameraViewMode == EGKitCameraMode::CustomRig && ActiveContextSource.IsValid()
-				&& CameraViewTarget.Get() == OldPawn)
-			|| bOldCameraSourceTrackedPawn);
 	const bool bMayFollowPossession = CameraRequestOrder.Num() == 0
 		|| (IsValid(ActiveContext.Get()) && ActiveContext->bFollowPossession);
-	if (IsValid(NewPawn)
-		&& bMayFollowPossession
-		&& (CameraViewMode == EGKitCameraMode::Follow || CameraViewMode == EGKitCameraMode::None || bWasPawnCamera || bWasCustomPawnRig))
+	if (IsValid(NewPawn))
 	{
-		SelectStartupCamera(NewPawn);
-	}
-	else if ((CameraViewMode == EGKitCameraMode::Follow || bWasCustomPawnRig) && IsValid(NewPawn))
-	{
-		RetireCustomRigIfReplaced(nullptr);
-		if (AActor* Old = CameraViewTarget.Get()) Old->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleTargetEndPlay);
-		CameraViewMode = EGKitCameraMode::None;
-		CameraViewTarget.Reset();
-		CustomRigCamera = nullptr;
-		SceneCameraSource.Reset();
-		bSceneCameraFromPossessedPawn = false;
-		AppliedViewTarget.Reset();
-		AppliedCameraComponent.Reset();
-		ApplyCameraViewRequest();
+		// Always refresh the Base Camera for the newly possessed Pawn. A temporary context with
+		// Follow Possession disabled remains visible while its underlying base source is updated.
+		ResolveBaseCamera(NewPawn, !HasActiveTemporaryCameraRequest());
+		if (bMayFollowPossession && (bCinematicActive || bCinematicHandoffPending || IsExternalCameraControlActive()))
+		{
+			bBaseCameraHandoffPending = true;
+		}
+		if (bMayFollowPossession && !IsBaseCameraActivationBlocked())
+		{
+			if (bBaseCameraResolved && IsValid(BaseCameraSource.Get()))
+				ActivateBaseCamera(GetDefaultViewTransition());
+			else if (!HasActiveTemporaryCameraRequest())
+				ApplySafeCameraFallback(GetDefaultViewTransition());
+		}
+		else if (!HasActiveTemporaryCameraRequest() && !IsBaseCameraActivationBlocked())
+		{
+			// A stale request may have lost its source before EndPlay cleanup. Do not leave an
+			// obsolete Pawn-linked ViewTarget active when the request stack has no valid owner.
+			if (bBaseCameraResolved && IsValid(BaseCameraSource.Get()))
+				ActivateBaseCamera(GetDefaultViewTransition());
+			else
+				ApplySafeCameraFallback(GetDefaultViewTransition());
+		}
 	}
 	OnCameraPossessionResolved.Broadcast(NewPawn);
 }
@@ -2353,7 +2369,7 @@ void AGKitCameraDirector::ReconcilePendingPossessionChange(const bool bControlle
 		UE_LOG(LogGKitCameraDirectorManager, Log,
 			TEXT("[PossessionChangedBeforePOV][Frame=%llu] Old=%s New=%s"),
 			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(ReleasedPawn), *GetNameSafe(CurrentPawn));
-		ApplyPossessedPawnChange(ReleasedPawn, CurrentPawn, bPreviousSourceTrackedPawn);
+		ApplyPossessedPawnChange(CurrentPawn);
 		return;
 	}
 
@@ -2420,6 +2436,7 @@ void AGKitCameraDirector::HandleConfirmedPossessionLoss(APawn* ReleasedPawn, AAc
 	FollowPawn = nullptr;
 	BindPossessedPawnRestart(nullptr);
 	SyncCameraSync(nullptr);
+	ClearBaseCamera();
 	if (bShouldClearPawnView)
 	{
 		if (AActor* Old = CameraViewTarget.Get()) Old->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleTargetEndPlay);
@@ -2527,46 +2544,358 @@ void AGKitCameraDirector::HandlePossessedPawnRestarted(APawn* Pawn)
 		static_cast<long long>(CameraRequestRevision));
 }
 
-void AGKitCameraDirector::SelectStartupCamera(APawn* Pawn)
+bool AGKitCameraDirector::HasActiveTemporaryCameraRequest() const
 {
-	if (!IsValid(Pawn))
+	for (int32 Index = CameraRequestOrder.Num() - 1; Index >= 0; --Index)
 	{
-		return;
+		const FGuid Handle = CameraRequestOrder[Index];
+		const FGKitCameraRequestRecord* Request = CameraRequestSources.Find(Handle);
+		if (Request && IsValid(Request->Context.Get()) && IsValid(Request->Source.Get())
+			&& CameraRequestTargets.Contains(Handle) && CameraRequestTargets.FindRef(Handle).IsValid())
+		{
+			return true;
+		}
 	}
+	return false;
+}
+
+bool AGKitCameraDirector::IsBaseCameraActivationBlocked() const
+{
+	return IsExternalCameraControlActive() || bCinematicActive || bCinematicHandoffPending
+		|| bCinematicEndAwaitingHandoff || ActiveFocusHandle.IsValid() || IsValid(FocusCamera);
+}
+
+void AGKitCameraDirector::ClearBaseCamera()
+{
+	AActor* PreviousSource = BaseCameraSource.Get();
+	AActor* PreviousOwnedSource = BaseCameraOwnedSource.Get();
+	if (AActor* PreviousTarget = BaseCameraTarget.Get())
+		PreviousTarget->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	if (APawn* PreviousPawn = BaseCameraPawn.Get())
+		PreviousPawn->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	BaseCameraPawn.Reset();
+	BaseCameraSource.Reset();
+	BaseCameraOwnedSource.Reset();
+	BaseCameraComponent.Reset();
+	BaseCameraTarget.Reset();
+	BaseCameraMode = EGKitCameraMode::None;
+	BaseCameraContext = nullptr;
+	BaseCameraOperatorMode = NAME_None;
+	BaseCameraControlPolicy = EGKitCameraControlPolicy::FreeLook;
+	bBaseCameraControlPolicyActive = false;
+	bBaseCameraResolved = false;
+	if (IsValid(PreviousSource)) RetireReleasedContextRigIfNeeded(PreviousSource);
+	if (IsValid(PreviousOwnedSource) && PreviousOwnedSource != PreviousSource)
+		RetireReleasedContextRigIfNeeded(PreviousOwnedSource);
+}
+
+void AGKitCameraDirector::CaptureCurrentViewAsBaseCamera()
+{
+	AActor* Source = GetActiveCameraSource();
+	if (!IsValid(Source)) return;
+	APlayerController* Controller = GetOwningLocalController();
+	APawn* Pawn = IsValid(Controller) ? Controller->GetPawn().Get() : FollowPawn.Get();
+	AActor* PreviousSource = BaseCameraSource.Get();
+	AActor* PreviousOwnedSource = BaseCameraOwnedSource.Get();
+	AActor* PreviousTarget = BaseCameraTarget.Get();
+	APawn* PreviousPawn = BaseCameraPawn.Get();
+	BaseCameraPawn = Pawn;
+	BaseCameraSource = Source;
+	BaseCameraComponent = GetActiveCameraComponent();
+	BaseCameraTarget = IsValid(CameraViewTarget.Get()) ? CameraViewTarget.Get() : Source;
+	BaseCameraMode = CameraViewMode;
+	BaseCameraContext = ActiveContext;
+	BaseCameraOperatorMode = GetActiveCameraMode();
+	BaseCameraControlPolicy = CameraControlPolicy;
+	bBaseCameraControlPolicyActive = bCameraControlPolicyActive;
+	BaseCameraOwnedSource = Source == PreviousSource && PreviousOwnedSource
+		? PreviousOwnedSource
+		: (IsValid(Controller) && Source->GetOwner() == Controller
+			&& (IsContextRigCached(Source) || Source == FollowCamera || Source == OrbitCamera
+				|| Source == RuntimeOrbitCamera || Source == CustomRigCamera || Source == ThirdPersonCamera))
+			? Source : nullptr;
+	bBaseCameraResolved = true;
+	if (IsValid(PreviousTarget) && PreviousTarget != BaseCameraTarget.Get())
+		PreviousTarget->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	if (IsValid(PreviousPawn) && PreviousPawn != Pawn)
+		PreviousPawn->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	if (IsValid(BaseCameraPawn.Get()))
+		BaseCameraPawn->OnEndPlay.AddUniqueDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	if (AActor* BaseTarget = BaseCameraTarget.Get())
+		BaseTarget->OnEndPlay.AddUniqueDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	RetiringContextRigs.Remove(Source);
+	RetiringCustomRigCameras.Remove(Cast<AGKitTargetCameraActor>(Source));
+	if (PreviousSource && PreviousSource != Source) RetireReleasedContextRigIfNeeded(PreviousSource);
+	if (PreviousOwnedSource && PreviousOwnedSource != Source) RetireReleasedContextRigIfNeeded(PreviousOwnedSource);
+}
+
+bool AGKitCameraDirector::ResolveBaseCamera(APawn* Pawn, const bool bAllowLegacyFollowFallback)
+{
+	if (!IsValid(Pawn) || Pawn->GetWorld() != GetWorld())
+	{
+		ClearBaseCamera();
+		return false;
+	}
+
+	AActor* ResolvedSource = nullptr;
+	AActor* ResolvedTarget = nullptr;
+	AActor* OwnedRig = nullptr;
+	UCameraComponent* ResolvedCamera = nullptr;
+	UGKitCameraContextDefinition* ResolvedContext = nullptr;
+	EGKitCameraMode ResolvedMode = EGKitCameraMode::None;
+	FName ResolvedOperatorMode = NAME_None;
+	bool bResolved = false;
+
 	UGKitCameraConfiguration* Configuration = CameraConfiguration.LoadSynchronous();
 	if (IsValid(Configuration) && IsValid(Configuration->DefaultContext))
 	{
 		FGKitCameraContextRequestParams Params;
 		Params.TargetActor = Pawn;
-		const FGuid StartupHandle = RequestCameraContext(Configuration->DefaultContext, Params);
-		if (StartupHandle.IsValid())
+		if (InitializeCameraContext(Configuration->DefaultContext, Params, nullptr,
+			ResolvedSource, ResolvedCamera, OwnedRig) && IsValid(ResolvedSource))
 		{
-			CameraRequestOrder.Remove(StartupHandle);
-			CameraRequestSources.Remove(StartupHandle);
-			CameraRequestTargets.Remove(StartupHandle);
-			CameraRequestModes.Remove(StartupHandle);
-			CameraRequestOperatorModes.Remove(StartupHandle);
-			PreContextRequestSource.Reset();
-			PreContextRequestCamera.Reset();
-			PreContextRequestTarget.Reset();
-			PreContextRequestContext = nullptr;
-			PreContextOperatorMode = NAME_None;
-			return;
+			ResolvedContext = Configuration->DefaultContext;
+			if (const UGKitCameraOperatorComponent* Operator = GetCameraOperator(ResolvedSource))
+				ResolvedOperatorMode = Operator->GetActiveProfile();
+
+			if (const AGKitTargetCameraActor* TargetRig = Cast<AGKitTargetCameraActor>(ResolvedSource))
+			{
+				ResolvedTarget = IsValid(TargetRig->GetTarget()) ? TargetRig->GetTarget() : ResolvedSource;
+			}
+			else if (const UGKitCameraOperatorComponent* Operator = GetCameraOperator(ResolvedSource))
+			{
+				const UGKitCameraTrackingComponent* Anchor = Operator->GetCameraAnchor();
+				ResolvedTarget = IsValid(Anchor) && IsValid(Anchor->TargetActor) ? Anchor->TargetActor.Get()
+					: IsValid(Anchor) && IsValid(Anchor->TargetComponent) ? Anchor->TargetComponent->GetOwner() : ResolvedSource;
+			}
+			else ResolvedTarget = ResolvedSource;
+
+			ResolvedMode = Cast<AGKitTargetCameraActor>(ResolvedSource) || GetCameraOperator(ResolvedSource)
+				? (Cast<AGKitThirdPersonCameraActor>(ResolvedSource) ? EGKitCameraMode::ThirdPerson : EGKitCameraMode::CustomRig)
+				: EGKitCameraMode::Scene;
+			if (ResolvedSource == Pawn && !IsValid(ResolvedCamera) && ResolvedMode == EGKitCameraMode::Scene)
+			{
+				TArray<UGKitPawnCameraSourceComponent*> PawnSources;
+				Pawn->GetComponents<UGKitPawnCameraSourceComponent>(PawnSources);
+				if (PawnSources.Num() == 1)
+				{
+					if (UCameraComponent* ExplicitPawnCamera = PawnSources[0]->GetCameraComponent(); IsValid(ExplicitPawnCamera))
+						ResolvedCamera = ExplicitPawnCamera;
+				}
+				else if (PawnSources.Num() > 1)
+				{
+					UE_LOG(LogGKitCameraDirectorManager, Error,
+						TEXT("Pawn %s has multiple Pawn Camera Source declarations; retaining the configured actor fallback view."), *GetNameSafe(Pawn));
+				}
+			}
+			bResolved = true;
+		}
+		else if (IsValid(OwnedRig) && !IsContextRigCached(OwnedRig))
+		{
+			OwnedRig->Destroy();
+			OwnedRig = nullptr;
 		}
 	}
 
-	TArray<UGKitPawnCameraSourceComponent*> Declarations;
-	Pawn->GetComponents<UGKitPawnCameraSourceComponent>(Declarations);
-	if (Declarations.Num() == 1)
+	if (!bResolved)
 	{
-		if (UCameraComponent* Camera = Declarations[0]->GetCameraComponent(); IsValid(Camera) && SetSceneCameraWithTransition(Camera, GetDefaultViewTransition())) return;
+		TArray<UGKitPawnCameraSourceComponent*> Declarations;
+		Pawn->GetComponents<UGKitPawnCameraSourceComponent>(Declarations);
+		if (Declarations.Num() > 1)
+		{
+			UE_LOG(LogGKitCameraDirectorManager, Error,
+				TEXT("Pawn %s has multiple Pawn Camera Source declarations; base camera selection is ambiguous."), *GetNameSafe(Pawn));
+		}
+		else if (Declarations.Num() == 1)
+		{
+			if (UCameraComponent* Camera = Declarations[0]->GetCameraComponent(); IsValid(Camera))
+			{
+				ResolvedCamera = Camera;
+				ResolvedSource = Camera->GetOwner();
+				ResolvedTarget = ResolvedSource;
+				ResolvedMode = EGKitCameraMode::Scene;
+				bResolved = IsValid(ResolvedSource);
+			}
+		}
+		if (!bResolved && Declarations.Num() <= 1 && bAllowLegacyFollowFallback)
+		{
+			// The legacy Follow fallback is a last resort. Do not retarget its singleton while a
+			// temporary view is using it; a later stack-empty restore can resolve it safely.
+			if (GetActiveCameraSource() != FollowCamera && EnsureFollowCamera(Pawn, false))
+			{
+				ResolvedSource = FollowCamera;
+				ResolvedCamera = IsValid(FollowCamera) ? FollowCamera->GetAuthoredCameraComponent() : nullptr;
+				ResolvedTarget = Pawn;
+				ResolvedMode = EGKitCameraMode::Follow;
+				bResolved = IsValid(ResolvedSource) && IsValid(ResolvedCamera);
+			}
+		}
 	}
-	else if (Declarations.Num() > 1)
+
+	if (!bResolved)
 	{
-		UE_LOG(LogGKitCameraDirectorManager, Error, TEXT("Pawn %s has multiple Pawn Camera Source declarations; startup camera selection is ambiguous."), *GetNameSafe(Pawn));
+		ClearBaseCamera();
+		BaseCameraPawn = Pawn;
+		return false;
+	}
+
+	AActor* PreviousSource = BaseCameraSource.Get();
+	AActor* PreviousOwnedSource = BaseCameraOwnedSource.Get();
+	AActor* PreviousTarget = BaseCameraTarget.Get();
+	APawn* PreviousPawn = BaseCameraPawn.Get();
+	BaseCameraPawn = Pawn;
+	BaseCameraSource = ResolvedSource;
+	BaseCameraOwnedSource = IsValid(OwnedRig) ? OwnedRig : (ResolvedSource == FollowCamera ? ResolvedSource : nullptr);
+	BaseCameraComponent = ResolvedCamera;
+	BaseCameraTarget = ResolvedTarget;
+	BaseCameraMode = ResolvedMode;
+	BaseCameraContext = ResolvedContext;
+	BaseCameraOperatorMode = ResolvedOperatorMode;
+	BaseCameraControlPolicy = EGKitCameraControlPolicy::FreeLook;
+	bBaseCameraControlPolicyActive = false;
+	if (ResolvedMode == EGKitCameraMode::Follow)
+	{
+		BaseCameraControlPolicy = EGKitCameraControlPolicy::CameraFacing;
+		bBaseCameraControlPolicyActive = true;
+	}
+	else if (ResolvedMode == EGKitCameraMode::Scene && IsValid(ResolvedCamera)
+		&& ResolvedCamera->GetOwner() == Pawn && ResolvedCamera->bUsePawnControlRotation)
+	{
+		BaseCameraControlPolicy = EGKitCameraControlPolicy::CameraFacing;
+		bBaseCameraControlPolicyActive = true;
+	}
+	bBaseCameraResolved = true;
+	if (IsValid(PreviousTarget) && PreviousTarget != ResolvedTarget)
+		PreviousTarget->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	if (IsValid(PreviousPawn) && PreviousPawn != Pawn)
+		PreviousPawn->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	Pawn->OnEndPlay.AddUniqueDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	if (AActor* BaseTarget = BaseCameraTarget.Get())
+		BaseTarget->OnEndPlay.AddUniqueDynamic(this, &ThisClass::HandleBaseCameraTargetEndPlay);
+	RetiringContextRigs.Remove(ResolvedSource);
+	RetiringCustomRigCameras.Remove(Cast<AGKitTargetCameraActor>(ResolvedSource));
+	if (PreviousSource && PreviousSource != ResolvedSource) RetireReleasedContextRigIfNeeded(PreviousSource);
+	if (PreviousOwnedSource && PreviousOwnedSource != ResolvedSource)
+		RetireReleasedContextRigIfNeeded(PreviousOwnedSource);
+	return true;
+}
+
+bool AGKitCameraDirector::ActivateBaseCamera(const FViewTargetTransitionParams& Transition)
+{
+	AActor* Source = BaseCameraSource.Get();
+	AActor* Target = BaseCameraTarget.Get();
+	UCameraComponent* Camera = BaseCameraComponent.Get();
+	if (!IsValid(Source) || !IsValid(Target)
+		|| (IsValid(Camera) && Camera->GetOwner() != Source)) return false;
+
+	const bool bSameSource = GetActiveCameraSource() == Source;
+	const float LocalProfileBlend = bSameSource ? FMath::Max(0.0f, Transition.BlendTime) : 0.0f;
+	if (UGKitCameraOperatorComponent* Operator = GetCameraOperator(Source))
+	{
+		if (!BaseCameraOperatorMode.IsNone() && Operator->GetActiveProfile() != BaseCameraOperatorMode
+			&& !Operator->SetActiveProfile(BaseCameraOperatorMode, LocalProfileBlend)) return false;
+	}
+
+	if (IsValid(BaseCameraContext))
+	{
+		return ApplyContextSelection(BaseCameraContext, Source, Camera, Transition, false, NAME_None);
+	}
+
+	RetireActiveContextRigIfNeeded(Source);
+	if (AActor* Old = CameraViewTarget.Get(); Old && Old != Target)
+		Old->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleTargetEndPlay);
+	CameraViewTarget = Target;
+	ActiveContextSource = (BaseCameraMode == EGKitCameraMode::CustomRig || BaseCameraMode == EGKitCameraMode::ThirdPerson)
+		? Source : nullptr;
+	CameraViewMode = BaseCameraMode;
+	ActiveContext = nullptr;
+	SceneCameraSource = BaseCameraMode == EGKitCameraMode::Scene ? Camera : nullptr;
+	bSceneCameraFromPossessedPawn = IsCameraSourceTrackingPawn(Source, BaseCameraPawn.Get())
+		|| (IsValid(Camera) && Camera->GetOwner() == BaseCameraPawn.Get());
+	CustomRigCamera = Cast<AGKitTargetCameraActor>(Source);
+	ThirdPersonCamera = Cast<AGKitThirdPersonCameraActor>(Source);
+	if (AGKitTargetCameraActor* TargetRig = Cast<AGKitTargetCameraActor>(Source))
+	{
+		if (BaseCameraMode == EGKitCameraMode::Follow) FollowCamera = TargetRig;
+		else if (BaseCameraMode == EGKitCameraMode::Orbit) OrbitCamera = TargetRig;
+	}
+	if (UGKitCameraOperatorComponent* Operator = GetCameraOperator(Source))
+	{
+		bCameraControlPolicyActive = Operator->IsRequestedControlPolicyEnabled();
+		if (bCameraControlPolicyActive) CameraControlPolicy = Operator->GetRequestedPawnRotationIntent();
+		SynchronizeControlRotationFromOperator(Operator);
+	}
+	else
+	{
+		bCameraControlPolicyActive = bBaseCameraControlPolicyActive;
+		CameraControlPolicy = BaseCameraControlPolicy;
+	}
+
+	if (!RegisterCameraSource(Source, Camera)) return false;
+	Source->OnEndPlay.AddUniqueDynamic(this, &ThisClass::HandleTargetEndPlay);
+	Target->OnEndPlay.AddUniqueDynamic(this, &ThisClass::HandleTargetEndPlay);
+	return ApplyCameraViewRequest(&Transition);
+}
+
+bool AGKitCameraDirector::ApplySafeCameraFallback(const FViewTargetTransitionParams& Transition)
+{
+	APlayerController* Controller = GetOwningLocalController();
+	if (!IsValid(Controller)) return false;
+	RetireActiveContextRigIfNeeded(Controller);
+	if (AActor* Old = CameraViewTarget.Get(); IsValid(Old) && Old != Controller)
+		Old->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleTargetEndPlay);
+	CameraViewMode = EGKitCameraMode::None;
+	CameraViewTarget = Controller;
+	ActiveContextSource.Reset();
+	ActiveContext = nullptr;
+	SceneCameraSource.Reset();
+	CustomRigCamera = nullptr;
+	ThirdPersonCamera = nullptr;
+	bSceneCameraFromPossessedPawn = false;
+	bCameraControlPolicyActive = false;
+	return ApplyCameraViewRequest(&Transition);
+}
+
+void AGKitCameraDirector::SelectStartupCamera(APawn* Pawn, const bool bAllowDuringPossessionFollowingRequest)
+{
+	if (!IsValid(Pawn))
+	{
+		ClearBaseCamera();
+		if (!HasActiveTemporaryCameraRequest() && !IsBaseCameraActivationBlocked())
+			ApplySafeCameraFallback(GetDefaultViewTransition());
 		return;
 	}
-	FollowActor(Pawn, GetDefaultViewTransition());
+
+	const bool bResolvedForPawn = bBaseCameraResolved && !BaseCameraPawn.IsStale()
+		&& BaseCameraPawn.Get() == Pawn && IsValid(BaseCameraSource.Get())
+		&& IsValid(BaseCameraTarget.Get()) && !BaseCameraComponent.IsStale()
+		&& (!BaseCameraComponent.IsValid() || BaseCameraComponent->GetOwner() == BaseCameraSource.Get());
+	if (!bResolvedForPawn) ResolveBaseCamera(Pawn, !HasActiveTemporaryCameraRequest());
+	if (IsBaseCameraActivationBlocked()
+		|| (HasActiveTemporaryCameraRequest() && !bAllowDuringPossessionFollowingRequest)) return;
+
+	if (!bBaseCameraResolved || !IsValid(BaseCameraSource.Get()))
+	{
+		ClearBaseCamera();
+		ApplySafeCameraFallback(GetDefaultViewTransition());
+		return;
+	}
+	if (!ActivateBaseCamera(GetDefaultViewTransition())) ApplySafeCameraFallback(GetDefaultViewTransition());
+}
+
+void AGKitCameraDirector::HandleBaseCameraTargetEndPlay(AActor* Actor, EEndPlayReason::Type)
+{
+	if (BaseCameraTarget.Get() != Actor && BaseCameraPawn.Get() != Actor) return;
+	const bool bActiveSourceWillNotifySeparately = GetActiveCameraSource() == Actor || AppliedViewTarget.Get() == Actor;
+	ClearBaseCamera();
+	if (bActiveSourceWillNotifySeparately || HasActiveTemporaryCameraRequest() || IsBaseCameraActivationBlocked()) return;
+
+	APlayerController* Controller = GetOwningLocalController();
+	APawn* CurrentPawn = IsValid(Controller) ? Controller->GetPawn() : nullptr;
+	if (IsValid(CurrentPawn) && CurrentPawn != Actor)
+		SelectStartupCamera(CurrentPawn);
+	else
+		ApplySafeCameraFallback(GetDefaultViewTransition());
 }
 
 void AGKitCameraDirector::HandleWorldReadinessRequested(UWorld* World)
