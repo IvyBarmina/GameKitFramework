@@ -114,6 +114,9 @@ void UGKitInteractorComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	RemoveInputBindings();
 	InputRouter.Reset();
 	TraceViewpointProvider.Unbind();
+	TraceViewpointProviderOwner.Reset();
+	TraceSourceComponentOverride.Reset();
+	TraceSourceComponentOverrideOwner.Reset();
 	CancelActiveInputs();
 	ClearInteractionState();
 	Super::EndPlay(EndPlayReason);
@@ -148,6 +151,7 @@ void UGKitInteractorComponent::ApplyInteractorContext(const FGKitInteractorConte
 	CancelActiveInputs();
 	ActiveContext = NewContext;
 	TraceSourceComponentOverride.Reset();
+	TraceSourceComponentOverrideOwner.Reset();
 	ActiveContext.Trace.Distance = FMath::Max(0.0f, ActiveContext.Trace.Distance);
 	ActiveContext.ProximityDirect.SearchRadius = FMath::Max(0.0f, ActiveContext.ProximityDirect.SearchRadius);
 	ActiveContext.ProximityHint.HintRadius = FMath::Max(0.0f, ActiveContext.ProximityHint.HintRadius);
@@ -177,17 +181,27 @@ void UGKitInteractorComponent::SetTraceSource(const EGKitInteractionTraceSource 
 		ClearResolvedInteractionState();
 	}
 	ActiveContext.Trace.Source = Source;
-	TraceSourceComponentOverride = SourceComponent;
+	TraceSourceComponentOverride = Source == EGKitInteractionTraceSource::SceneComponent
+		&& IsValid(SourceComponent) ? SourceComponent : nullptr;
+	TraceSourceComponentOverrideOwner.Reset();
 	RefreshNow();
 	OnTraceConfigurationChanged.Broadcast();
 }
 
 void UGKitInteractorComponent::SetTraceSourceComponentOverride(USceneComponent* SourceComponent)
 {
+	SetTraceSourceComponentOverride(SourceComponent, nullptr);
+}
+
+void UGKitInteractorComponent::SetTraceSourceComponentOverride(USceneComponent* SourceComponent, UObject* OwnerToken)
+{
 	if (ActiveContext.Trace.Source != EGKitInteractionTraceSource::SceneComponent) return;
 	if (IsValid(SourceComponent) && SourceComponent->GetWorld() != GetWorld()) return;
+	if (OwnerToken && TraceSourceComponentOverride.IsValid()
+		&& TraceSourceComponentOverrideOwner.Get() != OwnerToken) return;
 	if (TraceSourceComponentOverride.Get() == SourceComponent) return;
 	TraceSourceComponentOverride = IsValid(SourceComponent) ? SourceComponent : nullptr;
+	TraceSourceComponentOverrideOwner = OwnerToken;
 	RefreshNow();
 }
 
@@ -195,7 +209,27 @@ void UGKitInteractorComponent::ClearTraceSourceComponentOverride()
 {
 	if (!TraceSourceComponentOverride.IsValid()) return;
 	TraceSourceComponentOverride.Reset();
+	TraceSourceComponentOverrideOwner.Reset();
 	RefreshNow();
+}
+
+void UGKitInteractorComponent::ClearTraceSourceComponentOverride(UObject* OwnerToken)
+{
+	if (!OwnerToken || TraceSourceComponentOverrideOwner.Get() != OwnerToken) return;
+	ClearTraceSourceComponentOverride();
+}
+
+void UGKitInteractorComponent::SetViewpointProvider(FGKitInteractorViewpointProvider Provider, UObject* OwnerToken)
+{
+	if (!OwnerToken || (TraceViewpointProvider.IsBound() && TraceViewpointProviderOwner.Get() != OwnerToken)) return;
+	TraceViewpointProvider = MoveTemp(Provider);
+	TraceViewpointProviderOwner = OwnerToken;
+}
+
+void UGKitInteractorComponent::ClearViewpointProvider(UObject* OwnerToken)
+{
+	if (!OwnerToken || TraceViewpointProviderOwner.Get() != OwnerToken) return;
+	ClearViewpointProvider();
 }
 
 void UGKitInteractorComponent::SetProximityDirectEnabled(const bool bEnabled)
@@ -302,7 +336,7 @@ void UGKitInteractorComponent::RemoveInputBindings()
 	BoundInputProfile.Reset();
 }
 
-void UGKitInteractorComponent::SyncInputBindings()
+void UGKitInteractorComponent::SyncInputBindings(const bool bForceRebind)
 {
 	APawn* Pawn = Cast<APawn>(GetOwner());
 	UEnhancedInputComponent* DesiredInput = Pawn ? Cast<UEnhancedInputComponent>(Pawn->InputComponent) : nullptr;
@@ -312,7 +346,7 @@ void UGKitInteractorComponent::SyncInputBindings()
 		RemoveInputBindings();
 		return;
 	}
-	if (BoundInputComponent.Get() == DesiredInput && BoundInputProfile.Get() == DesiredProfile)
+	if (!bForceRebind && BoundInputComponent.Get() == DesiredInput && BoundInputProfile.Get() == DesiredProfile)
 	{
 		return;
 	}
@@ -351,9 +385,17 @@ void UGKitInteractorComponent::HandlePawnRestarted(APawn* Pawn)
 	if (Pawn == GetOwner())
 	{
 		bLogNextInteractionInput = true;
+		UEnhancedInputComponent* PreviousInput = BoundInputComponent.Get();
+		UGKitInputProfile* PreviousProfile = BoundInputProfile.Get();
 		// PawnClientRestart creates/rebinds InputComponent after same-Pawn Possess. Re-resolve now
 		// rather than waiting for the periodic targeting refresh to notice the replacement.
 		RefreshNow();
+		// A repeated Possess may retain the same InputComponent pointer even though Pawn setup
+		// cleared its action bindings. Rebind our owned actions in that case; never clear other owners.
+		if (PreviousInput == BoundInputComponent.Get() && PreviousProfile == BoundInputProfile.Get())
+		{
+			SyncInputBindings(true);
+		}
 		UE_LOG(LogGKitInteractor, Log,
 			TEXT("[PawnRestarted][Frame=%llu] Pawn=%s Input=%s/%p BoundInput=%s/%p Profile=%s Bindings=%d Router=%s WorldInteraction=%d Enabled=%d TraceEnabled=%d TraceSource=%d TraceComponent=%s TraceAvailable=%d TraceCandidate=%s TargetingCandidate=%s Focus=%s Current=%s ViewpointBound=%d"),
 			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(Pawn), *GetNameSafe(Pawn->InputComponent), static_cast<const void*>(Pawn->InputComponent),

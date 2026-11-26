@@ -88,13 +88,13 @@ void UGKitUIRootWidget::BindInteractionCameraDirector(AGKitCameraDirector* Direc
 	}
 	if (IsValid(PreviousDirector))
 	{
-		PreviousDirector->OnActiveCameraComponentChanged.RemoveDynamic(this, &ThisClass::HandleActiveCameraComponentChanged);
+		PreviousDirector->OnActiveCameraSourceChanged.RemoveDynamic(this, &ThisClass::HandleActiveCameraComponentChanged);
 		PreviousDirector->OnCameraPossessionResolved.RemoveAll(this);
 	}
 	InteractionCameraDirector = IsValid(Director) ? Director : nullptr;
 	if (IsValid(Director))
 	{
-		Director->OnActiveCameraComponentChanged.AddUniqueDynamic(this, &ThisClass::HandleActiveCameraComponentChanged);
+		Director->OnActiveCameraSourceChanged.AddUniqueDynamic(this, &ThisClass::HandleActiveCameraComponentChanged);
 		Director->OnCameraPossessionResolved.AddUObject(this, &ThisClass::HandleCameraPossessionResolved);
 	}
 }
@@ -160,7 +160,7 @@ void UGKitUIRootWidget::HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPaw
 	ResolveInteractionSource(NewPawn);
 }
 
-void UGKitUIRootWidget::HandleActiveCameraComponentChanged(UCameraComponent* CameraComponent)
+void UGKitUIRootWidget::HandleActiveCameraComponentChanged(AActor*, UCameraComponent* CameraComponent)
 {
 	APlayerController* OwningPlayer = InteractionOwningPlayer.Get();
 	if (IsValid(CameraComponent) || !IsValid(OwningPlayer) || IsValid(OwningPlayer->GetPawn()))
@@ -224,6 +224,7 @@ void UGKitUIRootWidget::RegisterPersistentOverlayLayer(UPanelWidget* InLayer) { 
 
 void UGKitUIRootWidget::SetGameplayHUDVisible(const bool bVisible)
 {
+	bGameplayHUDVisible = bVisible;
 	OnGameplayHUDVisibilityChanged(bVisible);
 }
 

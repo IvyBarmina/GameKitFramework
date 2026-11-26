@@ -17,10 +17,12 @@ public class GameKitFramework : ModuleRules
 			"CommonInput",
 			"GameplayTags",
 			"EnhancedInput",
-			"InputCore"
+			"InputCore",
+			"LevelSequence",
+			"MovieScene"
 		});
 
-		PrivateDependencyModuleNames.AddRange(new[] { "Projects", "LevelSequence", "MovieScene" });
+		PrivateDependencyModuleNames.AddRange(new[] { "Projects" });
 
 		RuntimeDependencies.Add("$(PluginDir)/Content/Data/Configuration/*.ini", StagedFileType.UFS);
 	}

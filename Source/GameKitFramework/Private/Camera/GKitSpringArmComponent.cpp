@@ -2,24 +2,63 @@
 
 #include "CollisionQueryParams.h"
 #include "CollisionShape.h"
+#include "Camera/GKitCameraOperatorComponent.h"
+#include "DrawDebugHelpers.h"
 #include "Engine/World.h"
+#include "GameFramework/Actor.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogGKitCameraSpringArm, Log, All);
 
 UGKitSpringArmComponent::UGKitSpringArmComponent(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
-	PrimaryComponentTick.bCanEverTick = false;
-	bUsePawnControlRotation = false;
+	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bStartWithTickEnabled = false;
+	PrimaryComponentTick.TickGroup = TG_PostPhysics;
 	bEnableCameraLag = false;
-	bEnableCameraRotationLag = true;
-	bUseCameraLagSubstepping = true;
+	bEnableCameraRotationLag = false;
+	bUseCameraLagSubstepping = false;
 	TargetArmLength = 500.0f;
+}
+
+void UGKitSpringArmComponent::BeginPlay()
+{
+	Super::BeginPlay();
+	bool bEvaluatedByOperator = false;
+	if (AActor* Owner = GetOwner())
+	{
+		TArray<UGKitCameraOperatorComponent*> Operators;
+		Owner->GetComponents<UGKitCameraOperatorComponent>(Operators);
+		for (UGKitCameraOperatorComponent* Operator : Operators)
+		{
+			if (IsValid(Operator) && Operator->ResolveReferences() && Operator->GetSpringArm() == this)
+			{
+				Operator->AcquireSpringArmEvaluationOwnership(this);
+				bEvaluatedByOperator = true;
+				break;
+			}
+		}
+	}
+	// An Operator claims and restores this arm's native tick explicitly. An unclaimed arm
+	// keeps the native SpringArm update, including Pawn Control Rotation and collision.
+	SetComponentTickEnabled(!bEvaluatedByOperator);
 }
 
 void UGKitSpringArmComponent::UpdateCameraArm(const float DeltaTime, const bool bSnap, const float DesiredArmLength)
 {
-	TargetArmLength = bSnap
-		? DesiredArmLength
-		: FMath::FInterpTo(TargetArmLength, DesiredArmLength, FMath::Max(0.0f, DeltaTime), ZoomInterpolationSpeed);
+	if ((bEnableCameraLag || bEnableCameraRotationLag) && !bWarnedIgnoredLagSettings)
+	{
+		bWarnedIgnoredLagSettings = true;
+		UE_LOG(LogGKitCameraSpringArm, Warning,
+			TEXT("SpringArm lag flags on %s are ignored by GKit evaluation; use the Anchor tracking damping to avoid duplicate filtering."),
+			*GetNameSafe(this));
+	}
+	const float MinimumLength = FMath::Min(MinimumArmLength, MaximumArmLength);
+	const float MaximumLength = FMath::Max(MinimumArmLength, MaximumArmLength);
+	const float ClampedDesiredLength = FMath::Clamp(DesiredArmLength, MinimumLength, MaximumLength);
+	TargetArmLength = bSnap || ZoomInterpolationSpeed <= 0.0f
+		? ClampedDesiredLength
+		: FMath::FInterpTo(TargetArmLength, ClampedDesiredLength, FMath::Max(0.0f, DeltaTime), ZoomInterpolationSpeed);
 	const FVector AuthoredTargetOffset = TargetOffset;
 	const FVector AuthoredSocketOffset = SocketOffset;
 	if (bUseArmLengthOffsetRange)
@@ -34,8 +73,8 @@ void UGKitSpringArmComponent::UpdateCameraArm(const float DeltaTime, const bool 
 	}
 	UpdateDesiredArmLocation(
 		bDoCollisionTest,
-		!bSnap && bEnableCameraLag,
-		!bSnap && bEnableCameraRotationLag,
+		false,
+		false,
 		bSnap ? 0.0f : FMath::Max(0.0f, DeltaTime));
 	TargetOffset = AuthoredTargetOffset;
 	SocketOffset = AuthoredSocketOffset;
@@ -43,7 +82,48 @@ void UGKitSpringArmComponent::UpdateCameraArm(const float DeltaTime, const bool 
 
 void UGKitSpringArmComponent::SetCollisionIgnoredActor(AActor* Actor)
 {
-	CollisionIgnoredActor = IsValid(Actor) ? Actor : nullptr;
+	AActor* DesiredActor = IsValid(Actor) ? Actor : nullptr;
+	if (CollisionIgnoredActor.Get() == DesiredActor && !CollisionIgnoredActor.IsStale()) return;
+	CollisionIgnoredActor = DesiredActor;
+}
+
+void UGKitSpringArmComponent::DrawDebugArm() const
+{
+	UWorld* World = GetWorld();
+	if (!World) return;
+
+	FVector EffectiveTargetOffset = TargetOffset;
+	if (bUseArmLengthOffsetRange)
+	{
+		const float MinLength = FMath::Min(MinimumArmLength, MaximumArmLength);
+		const float MaxLength = FMath::Max(MinimumArmLength, MaximumArmLength);
+		const float Alpha = MaxLength > MinLength
+			? FMath::Clamp((TargetArmLength - MinLength) / (MaxLength - MinLength), 0.0f, 1.0f)
+			: 1.0f;
+		EffectiveTargetOffset = FMath::Lerp(MinimumTargetOffset, MaximumTargetOffset, Alpha);
+	}
+
+	const FVector Pivot = GetComponentLocation() + GetTargetRotation().RotateVector(EffectiveTargetOffset);
+	const FVector UnobstructedCamera = GetUnfixedCameraPosition();
+	const FVector ResolvedCamera = GetSocketLocation(USpringArmComponent::SocketName);
+	DrawDebugPoint(World, Pivot, 10.0f, FColor::Blue, false, 0.0f);
+	DrawDebugPoint(World, UnobstructedCamera, 8.0f, FColor(255, 128, 0), false, 0.0f);
+	DrawDebugPoint(World, ResolvedCamera, 10.0f, FColor::Cyan, false, 0.0f);
+	const auto DrawCappedConnector = [World](const FVector& Start, const FVector& End, const FColor& Color, const float Thickness)
+	{
+		const FVector Delta = End - Start;
+		const float Distance = Delta.Size();
+		const FVector DisplayEnd = Start + Delta.GetSafeNormal() * FMath::Min(Distance, 500.0f);
+		DrawDebugLine(World, Start, DisplayEnd, Color, false, 0.0f, 0, Thickness);
+		if (Distance > 500.0f)
+			DrawDebugString(World, DisplayEnd, FString::Printf(TEXT("Arm %.0f cm"), Distance), nullptr, Color, 0.0f, true);
+	};
+	DrawCappedConnector(Pivot, UnobstructedCamera, FColor(255, 128, 0), 1.25f);
+	DrawCappedConnector(Pivot, ResolvedCamera, FColor::Cyan, 1.5f);
+	if (!UnobstructedCamera.Equals(ResolvedCamera, 1.0f))
+	{
+		DrawCappedConnector(UnobstructedCamera, ResolvedCamera, FColor::Red, 1.5f);
+	}
 }
 
 void UGKitSpringArmComponent::UpdateDesiredArmLocation(

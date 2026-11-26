@@ -3,12 +3,6 @@
 #include "Framework/Commands/Commands.h"
 #include "Framework/Commands/UICommandList.h"
 #include "Framework/Docking/TabManager.h"
-#include "Camera/GKitCameraOperatorDetailsCustomization.h"
-#include "Camera/GKitCameraOperatorProfileCustomization.h"
-#include "Camera/GKitCameraPawnRotationPolicyCustomization.h"
-#include "Camera/GKitPawnCameraContextOverrideCustomization.h"
-#include "Camera/GKitCameraSyncComponent.h"
-#include "PropertyEditorModule.h"
 #include "SGKitDevPanel.h"
 #include "Styling/AppStyle.h"
 #include "ToolMenus.h"
@@ -46,21 +40,6 @@ class FGameKitFrameworkEditorModule final : public IModuleInterface
 public:
 	virtual void StartupModule() override
 	{
-		FPropertyEditorModule& PropertyEditor = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
-		PropertyEditor.RegisterCustomPropertyTypeLayout(
-			FGKitPawnCameraContextOverride::StaticStruct()->GetFName(),
-			FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FGKitPawnCameraContextOverrideCustomization::MakeInstance));
-		PropertyEditor.RegisterCustomPropertyTypeLayout(
-			FGKitCameraOperatorProfile::StaticStruct()->GetFName(),
-			FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FGKitCameraOperatorProfileCustomization::MakeInstance));
-		PropertyEditor.RegisterCustomPropertyTypeLayout(
-			FGKitCameraPawnRotationPolicy::StaticStruct()->GetFName(),
-			FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FGKitCameraPawnRotationPolicyCustomization::MakeInstance));
-		PropertyEditor.RegisterCustomClassLayout(
-			UGKitCameraOperatorComponent::StaticClass()->GetFName(),
-			FOnGetDetailCustomizationInstance::CreateStatic(&FGKitCameraOperatorDetailsCustomization::MakeInstance));
-		PropertyEditor.NotifyCustomizationModuleChanged();
-
 		FGKitDevToolsCommands::Register();
 		PluginCommands = MakeShared<FUICommandList>();
 		PluginCommands->MapAction(
@@ -79,16 +58,6 @@ public:
 
 	virtual void ShutdownModule() override
 	{
-		if (FModuleManager::Get().IsModuleLoaded(TEXT("PropertyEditor")))
-		{
-			FPropertyEditorModule& PropertyEditor = FModuleManager::GetModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
-			PropertyEditor.UnregisterCustomPropertyTypeLayout(FGKitPawnCameraContextOverride::StaticStruct()->GetFName());
-			PropertyEditor.UnregisterCustomPropertyTypeLayout(FGKitCameraOperatorProfile::StaticStruct()->GetFName());
-			PropertyEditor.UnregisterCustomPropertyTypeLayout(FGKitCameraPawnRotationPolicy::StaticStruct()->GetFName());
-			PropertyEditor.UnregisterCustomClassLayout(UGKitCameraOperatorComponent::StaticClass()->GetFName());
-			PropertyEditor.NotifyCustomizationModuleChanged();
-		}
-
 		UToolMenus::UnRegisterStartupCallback(this);
 		UToolMenus::UnregisterOwner(this);
 

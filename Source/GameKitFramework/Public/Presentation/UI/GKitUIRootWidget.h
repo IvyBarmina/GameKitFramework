@@ -47,6 +47,8 @@ public:
 	/** Announces gameplay HUD visibility intent to the authored Root so it can play its own transition. */
 	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|HUD", meta=(DisplayName="Set Gameplay HUD Visible"))
 	void SetGameplayHUDVisible(bool bVisible);
+	/** Last visibility intent announced through SetGameplayHUDVisible. */
+	bool IsGameplayHUDVisible() const { return bGameplayHUDVisible; }
 
 	UFUNCTION(BlueprintCallable, Category="GKit|UI|Root|Notifications", meta=(DisplayName="Register Notification Host"))
 	void RegisterNotificationHost(UPanelWidget* InHost, TSubclassOf<UGKitNotificationViewWidget> InViewClass);
@@ -119,6 +121,7 @@ private:
 	UPROPERTY(Transient) TArray<TObjectPtr<UGKitNotificationViewWidget>> ActiveNotificationViews;
 	TArray<FGKitNotificationRequest> PendingNotifications;
 	bool bRootTearingDown = false;
+	bool bGameplayHUDVisible = true;
 
 	void PumpNotificationQueue();
 	void HandleNotificationFinished(UGKitNotificationViewWidget* FinishedView);
@@ -130,7 +133,7 @@ private:
 	UFUNCTION()
 	void HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn);
 	UFUNCTION()
-	void HandleActiveCameraComponentChanged(UCameraComponent* CameraComponent);
+	void HandleActiveCameraComponentChanged(AActor* Source, UCameraComponent* CameraComponent);
 	UFUNCTION()
 	void HandleInteractionPawnRestarted(APawn* Pawn);
 	UFUNCTION()

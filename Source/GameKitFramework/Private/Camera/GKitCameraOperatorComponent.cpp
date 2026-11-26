@@ -1,854 +1,910 @@
 #include "Camera/GKitCameraOperatorComponent.h"
 
 #include "Camera/CameraComponent.h"
+#include "Camera/GKitCameraConstraintsComposerComponent.h"
 #include "Camera/GKitCameraTrackingComponent.h"
-#include "Camera/GKitTargetCameraActor.h"
-#include "Components/SceneComponent.h"
+#include "Camera/GKitSpringArmComponent.h"
+#include "Camera/GKitCameraDiagnostics.h"
+#include "DrawDebugHelpers.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
+#include "Components/SceneComponent.h"
+#include "HAL/IConsoleManager.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogGKitCameraOperator, Log, All);
+
+namespace GKitCameraDiagnostics
+{
+#if !UE_BUILD_SHIPPING
+	static TAutoConsoleVariable<int32> CVarCameraLifecycleLogging(
+		TEXT("gkit.Camera.DebugLifecycle"), 0,
+		TEXT("Emit gated GKit camera component registration, reference rebind, initialization, fallback-spawn, and Director evaluation-lease diagnostics."),
+		ECVF_Default);
+#endif
+
+	bool IsLifecycleLoggingEnabled()
+	{
+#if !UE_BUILD_SHIPPING
+		return CVarCameraLifecycleLogging.GetValueOnAnyThread() != 0;
+#else
+		return false;
+#endif
+	}
+}
 
 namespace
 {
-	template <typename TComponent>
-	TComponent* ResolveAuthoredComponentReference(AActor* Owner, TComponent* AuthoredReference)
+	void LogOperatorLifecycle(const TCHAR* Event, const UGKitCameraOperatorComponent* Operator)
 	{
-		if (!IsValid(Owner) || !IsValid(AuthoredReference)) return nullptr;
-		if (AuthoredReference->GetOwner() == Owner) return AuthoredReference;
+		if (!GKitCameraDiagnostics::IsLifecycleLoggingEnabled() || !IsValid(Operator)) return;
+		AActor* Owner = Operator->GetOwner();
+		UCameraComponent* Camera = Operator->GetCamera();
+		UE_LOG(LogGKitCameraOperator, Log,
+			TEXT("[Lifecycle][Frame=%llu] %s Operator=%s(%p) Owner=%s(%p) Camera=%s(%p)"),
+			static_cast<unsigned long long>(GFrameCounter), Event,
+			*GetNameSafe(Operator), static_cast<const void*>(Operator),
+			*GetNameSafe(Owner), static_cast<const void*>(Owner),
+			*GetNameSafe(Camera), static_cast<const void*>(Camera));
+	}
 
-		TArray<UActorComponent*> OwnerComponents;
-		Owner->GetComponents(OwnerComponents);
-		TComponent* Match = nullptr;
-		for (UActorComponent* OwnerComponent : OwnerComponents)
+	bool IsTargetValidInWorld(const FGKitCameraTarget& Target, const UWorld* ExpectedWorld)
+	{
+		if (!Target.IsValidTarget()) return false;
+		if (Target.bUseWorldTransform) return !Target.WorldTransform.ContainsNaN();
+		if (IsValid(Target.Component))
+			return Target.Component->GetWorld() == ExpectedWorld
+				&& (Target.Socket.IsNone() || Target.Component->DoesSocketExist(Target.Socket));
+		return IsValid(Target.Actor) && Target.Actor->GetWorld() == ExpectedWorld && Target.Socket.IsNone();
+	}
+
+	bool HasReference(const FComponentReference& Reference)
+	{
+		return Reference.ComponentProperty != NAME_None || !Reference.PathToComponent.IsEmpty()
+			|| Reference.OverrideComponent.IsValid() || Reference.OverrideComponent.IsStale()
+			|| Reference.OtherActor.IsValid() || Reference.OtherActor.IsStale();
+	}
+
+	template<typename TComponentType>
+	TComponentType* ResolveOptionalReference(AActor* Owner, const FComponentReference& Reference,
+		const TCHAR* Label, bool& bWarnedUnresolved, const bool bWarnOnFailure = true)
+	{
+		if (!IsValid(Owner)) return nullptr;
+		if (!HasReference(Reference))
 		{
-			TComponent* Candidate = Cast<TComponent>(OwnerComponent);
-			if (!IsValid(Candidate)) continue;
-
-			TSet<const UObject*> VisitedArchetypes;
-			for (const UObject* Archetype = Candidate->GetArchetype();
-				Archetype && !VisitedArchetypes.Contains(Archetype);
-				Archetype = Archetype->GetArchetype())
-			{
-				VisitedArchetypes.Add(Archetype);
-				if (Archetype != AuthoredReference) continue;
-				if (Match) return nullptr;
-				Match = Candidate;
-				break;
-			}
+			bWarnedUnresolved = false;
+			return nullptr;
 		}
-		return Match;
-	}
-
-	float BlendFloat(float A, float B, float Alpha) { return FMath::Lerp(A, B, Alpha); }
-	FVector BlendVector(const FVector& A, const FVector& B, float Alpha) { return FMath::Lerp(A, B, Alpha); }
-	FRotator BlendRotator(const FRotator& A, const FRotator& B, float Alpha) { return FMath::Lerp(A, B, Alpha).GetNormalized(); }
-
-	FGKitCameraTrackingSettings BlendTracking(const FGKitCameraTrackingSettings& A,
-		const FGKitCameraTrackingSettings& B, float Alpha)
-	{
-		FGKitCameraTrackingSettings Result = Alpha < 1.0f ? A : B;
-		Result.PositionOffset = BlendVector(A.PositionOffset, B.PositionOffset, Alpha);
-		Result.RotationOffset = BlendRotator(A.RotationOffset, B.RotationOffset, Alpha);
-		Result.PositionDampingSpeed = BlendFloat(A.PositionDampingSpeed, B.PositionDampingSpeed, Alpha);
-		Result.RotationDampingSpeed = BlendFloat(A.RotationDampingSpeed, B.RotationDampingSpeed, Alpha);
-		Result.VelocityLookAheadSeconds = BlendFloat(A.VelocityLookAheadSeconds, B.VelocityLookAheadSeconds, Alpha);
-		Result.MaximumLookAheadDistance = BlendFloat(A.MaximumLookAheadDistance, B.MaximumLookAheadDistance, Alpha);
-		Result.LookAheadDampingSpeed = BlendFloat(A.LookAheadDampingSpeed, B.LookAheadDampingSpeed, Alpha);
-		Result.StopReturnDuration = BlendFloat(A.StopReturnDuration, B.StopReturnDuration, Alpha);
-		return Result;
-	}
-
-	template <typename TComponent>
-	const TComponent* GetAuthoredTemplate(const TComponent* Component)
-	{
-		if (!IsValid(Component)) return nullptr;
-		if (const TComponent* Archetype = Cast<TComponent>(Component->GetArchetype())) return Archetype;
+		const bool bStaleExplicitComponentOnly = Reference.OverrideComponent.IsStale()
+			&& Reference.ComponentProperty == NAME_None && Reference.PathToComponent.IsEmpty();
+		const bool bStaleExternalActorOnly = Reference.OtherActor.IsStale()
+			&& Reference.ComponentProperty == NAME_None && Reference.PathToComponent.IsEmpty()
+			&& !Reference.OverrideComponent.IsValid() && !Reference.OverrideComponent.IsStale();
+		if (bStaleExplicitComponentOnly || bStaleExternalActorOnly)
+		{
+			if (bWarnOnFailure && !bWarnedUnresolved)
+			{
+				UE_LOG(LogGKitCameraOperator, Warning,
+					TEXT("Camera Operator on %s cannot resolve its %s component reference because its explicit component or Referenced Actor was destroyed; it will retry while the reference remains assigned."),
+					*GetNameSafe(Owner), Label);
+				bWarnedUnresolved = true;
+			}
+			return nullptr;
+		}
+		TComponentType* Component = Cast<TComponentType>(Reference.GetComponent(Owner));
+		if (!IsValid(Component) || Component->GetOwner() != Owner)
+		{
+			if (bWarnOnFailure && !bWarnedUnresolved)
+			{
+				UE_LOG(LogGKitCameraOperator, Warning,
+					TEXT("Camera Operator on %s cannot currently resolve its %s component reference (Referenced Actor=%s); the reference will be retried while it remains assigned."),
+					*GetNameSafe(Owner), Label, *GetNameSafe(Reference.OtherActor.Get()));
+				bWarnedUnresolved = true;
+			}
+			return nullptr;
+		}
+		bWarnedUnresolved = false;
 		return Component;
 	}
 }
 
 UGKitCameraOperatorComponent::UGKitCameraOperatorComponent()
 {
-	PrimaryComponentTick.bCanEverTick = false;
-
-	FGKitCameraOperatorProfile Exploration;
-	Exploration.ModeId = TEXT("Exploration");
-	Profiles.Add(Exploration);
-
-	FGKitCameraOperatorProfile Isometric;
-	Isometric.ModeId = TEXT("Isometric");
-	Isometric.AnchorTracking.bOverride = true;
-	Isometric.AnchorTracking.Settings.PositionOffset = FVector(0.0f, 0.0f, 100.0f);
-	Isometric.AnchorTracking.Settings.PositionDampingSpeed = 8.0f;
-	Isometric.AnchorTracking.Settings.RotationDampingSpeed = 6.0f;
-	Isometric.AnchorTracking.Settings.VelocityLookAheadSeconds = 0.15f;
-	Isometric.AnchorTracking.Settings.MaximumLookAheadDistance = 240.0f;
-	Isometric.AnchorTracking.Settings.bTrackTargetRotation = false;
-	Isometric.SpringArm.bOverride = true;
-	Isometric.SpringArm.RotationMode = EGKitArmRotationMode::Inherit;
-	Isometric.SpringArm.ArmLength = 850.0f;
-	Isometric.SpringArm.MinimumArmLength = 400.0f;
-	Isometric.SpringArm.MaximumArmLength = 1400.0f;
-	Isometric.SpringArm.bEnableCameraLag = false;
-	Isometric.SpringArm.bEnableCameraRotationLag = false;
-	Isometric.Camera.bOverride = true;
-	Isometric.Camera.FieldOfView = 55.0f;
-	Isometric.Control.bOverride = true;
-	Isometric.Control.InputRouting = EGKitCameraInputRouting::None;
-	Isometric.Control.PawnRotationPolicyId = TEXT("Independent");
-	Isometric.Control.ControlRotationSyncPolicy = EGKitCameraControlRotationSyncPolicy::Preserve;
-	Profiles.Add(Isometric);
-
-	FGKitCameraOperatorProfile Armed;
-	Armed.ModeId = TEXT("Armed");
-	Armed.SpringArm.bOverride = true;
-	Armed.SpringArm.ArmLength = 430.0f;
-	Armed.SpringArm.MinimumArmLength = 150.0f;
-	Armed.SpringArm.MaximumArmLength = 1400.0f;
-	Armed.SpringArm.SocketOffset = FVector(0.0f, 58.0f, 8.0f);
-	Armed.Camera.bOverride = true;
-	Armed.Camera.FieldOfView = 88.0f;
-	Armed.Control.bOverride = true;
-	Armed.Control.PawnRotationPolicyId = TEXT("AlwaysAlign");
-	Profiles.Add(Armed);
-
-	FGKitCameraOperatorProfile Targeting = Armed;
-	Targeting.ModeId = TEXT("Targeting");
-	Targeting.SpringArm.ArmLength = 245.0f;
-	Targeting.SpringArm.SocketOffset = FVector(0.0f, 42.0f, 5.0f);
-	Targeting.SpringArm.bEnableCameraLag = true;
-	Targeting.SpringArm.CameraLagSpeed = 18.0f;
-	Targeting.SpringArm.bEnableCameraRotationLag = true;
-	Targeting.SpringArm.CameraRotationLagSpeed = 18.0f;
-	Targeting.Camera.FieldOfView = 72.0f;
-	Profiles.Add(Targeting);
-
-	FGKitCameraOperatorProfile LookAt;
-	LookAt.ModeId = TEXT("LookAt");
-	LookAt.Camera.bOverride = true;
-	LookAt.Camera.AimMode = EGKitCameraAimMode::LookAt;
-	LookAt.Camera.CameraAimDampingSpeed = 10.0f;
-	LookAt.Control.bOverride = true;
-	LookAt.Control.InputRouting = EGKitCameraInputRouting::None;
-	LookAt.Control.ControlRotationSyncPolicy = EGKitCameraControlRotationSyncPolicy::Preserve;
-	Profiles.Add(LookAt);
-
-	FGKitCameraPawnRotationPolicy Independent;
-	Independent.ID = TEXT("Independent");
-	PawnRotationPolicies.Add(Independent);
-
-	FGKitCameraPawnRotationPolicy MovementAlign;
-	MovementAlign.ID = TEXT("MovementAlign");
-	MovementAlign.bOrientRotationToMovement = true;
-	PawnRotationPolicies.Add(MovementAlign);
-
-	FGKitCameraPawnRotationPolicy AlwaysAlign;
-	AlwaysAlign.ID = TEXT("AlwaysAlign");
-	AlwaysAlign.bUseControllerRotationYaw = true;
-	PawnRotationPolicies.Add(AlwaysAlign);
+	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bStartWithTickEnabled = true;
+	PrimaryComponentTick.TickGroup = TG_PostPhysics;
 }
 
-bool UGKitCameraOperatorComponent::ResolveReferences()
+void UGKitCameraOperatorComponent::OnRegister()
 {
-	if (bReferencesResolved && CameraAnchor.IsValid() && AimTarget.IsValid()
-		&& SpringArm.IsValid() && Camera.IsValid()) return true;
-	AActor* Owner = GetOwner();
-	if (!IsValid(Owner)) return false;
+	Super::OnRegister();
+	bReferenceCacheInitialized = false;
+	LogOperatorLifecycle(TEXT("OnRegister"), this);
+}
 
-	CameraAnchor = Cast<UGKitCameraTrackingComponent>(CameraAnchorComponentReference.GetComponent(Owner));
-	AimTarget = Cast<UGKitCameraTrackingComponent>(AimTargetComponentReference.GetComponent(Owner));
-	SpringArm = Cast<UGKitSpringArmComponent>(SpringArmComponentReference.GetComponent(Owner));
-	Camera = Cast<UCameraComponent>(CameraComponentReference.GetComponent(Owner));
-
-	// Existing Blueprint assets still serialize component templates in these legacy properties.
-	// Resolve them only when the new standard FComponentReference fields have not been authored.
-	if (!CameraAnchor.IsValid()) CameraAnchor = ResolveAuthoredComponentReference(Owner, CameraAnchorReference.Get());
-	if (!AimTarget.IsValid()) AimTarget = ResolveAuthoredComponentReference(Owner, AimTargetReference.Get());
-	if (!SpringArm.IsValid()) SpringArm = ResolveAuthoredComponentReference(Owner, SpringArmReference.Get());
-	if (!SpringArm.IsValid()) SpringArm = ResolveAuthoredComponentReference(Owner, CameraBoomReference.Get());
-	if (!Camera.IsValid()) Camera = ResolveAuthoredComponentReference(Owner, CameraReference.Get());
-
-	const bool bValid = CameraAnchor.IsValid() && AimTarget.IsValid() && SpringArm.IsValid() && Camera.IsValid()
-		&& CameraAnchor->GetOwner() == Owner && AimTarget->GetOwner() == Owner
-		&& SpringArm->GetOwner() == Owner && Camera->GetOwner() == Owner
-		&& SpringArm->GetAttachParent() == CameraAnchor.Get() && Camera->GetAttachParent() == SpringArm.Get()
-		&& AimTarget->GetAttachParent() == CameraAnchor->GetAttachParent();
-	if (!bValid)
-	{
-		UE_LOG(LogTemp, Error, TEXT("%s Camera Operator needs exactly one explicit Anchor, sibling AimTarget, GKit Spring Arm and Camera reference in the authored hierarchy."), *GetNameSafe(Owner));
-		bReferencesResolved = false;
-		return false;
-	}
-
-	CameraAnchor->PrimaryComponentTick.SetTickFunctionEnable(false);
-	AimTarget->PrimaryComponentTick.SetTickFunctionEnable(false);
-	SpringArm->PrimaryComponentTick.SetTickFunctionEnable(false);
-	bReferencesResolved = true;
-	CaptureAuthoredState();
-	return true;
+void UGKitCameraOperatorComponent::OnUnregister()
+{
+	LogOperatorLifecycle(TEXT("OnUnregister"), this);
+	bReferenceCacheInitialized = false;
+	ReleaseSpringArmEvaluationOwnership();
+	Super::OnUnregister();
 }
 
 void UGKitCameraOperatorComponent::BeginPlay()
 {
 	Super::BeginPlay();
-	if (!ResolveReferences()) return;
-	if (!FindProfile(DefaultModeId))
-	{
-		UE_LOG(LogTemp, Error, TEXT("%s Camera Operator Default Mode '%s' does not exist in Modes; the rig will not evaluate."),
-			*GetNameSafe(GetOwner()), *DefaultModeId.ToString());
-		return;
-	}
-	ApplyProfile(0.0f, true);
+	LogOperatorLifecycle(TEXT("BeginPlay"), this);
+	ResolveReferences();
+	if (APawn* Pawn = Cast<APawn>(GetOwner()))
+		if (!bOwningControllerExplicit) OwningController = Cast<APlayerController>(Pawn->GetController());
+	SetComponentTickEnabled(bAutoEvaluate && !bDirectorEvaluationOwned);
+	if (SpringArm.IsValid()) AcquireSpringArmEvaluationOwnership(SpringArm.Get());
 }
 
-void UGKitCameraOperatorComponent::CaptureAuthoredState()
+void UGKitCameraOperatorComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	if (!bReferencesResolved) return;
-	const UGKitCameraTrackingComponent* AnchorDefaults = GetAuthoredTemplate(CameraAnchor.Get());
-	const UGKitCameraTrackingComponent* AimDefaults = GetAuthoredTemplate(AimTarget.Get());
-	const UGKitSpringArmComponent* BoomDefaults = GetAuthoredTemplate(SpringArm.Get());
-	const UCameraComponent* CameraDefaults = GetAuthoredTemplate(Camera.Get());
-	if (!AnchorDefaults || !AimDefaults || !BoomDefaults || !CameraDefaults) return;
-
-	RigDefaults = FGKitCameraOperatorSettings();
-	RigDefaults.AnchorTracking = AnchorDefaults->TrackingSettings;
-	RigDefaults.AimTracking = AimDefaults->TrackingSettings;
-	RigDefaults.ArmRotationMode = BoomDefaults->ArmRotationMode;
-	RigDefaults.BoomRelativeRotation = BoomDefaults->GetRelativeRotation();
-	RigDefaults.ArmLength = BoomDefaults->TargetArmLength;
-	RigDefaults.MinimumArmLength = BoomDefaults->MinimumArmLength;
-	RigDefaults.MaximumArmLength = BoomDefaults->MaximumArmLength;
-	RigDefaults.TargetOffset = BoomDefaults->TargetOffset;
-	RigDefaults.SocketOffset = BoomDefaults->SocketOffset;
-	RigDefaults.bUseArmLengthOffsetRange = BoomDefaults->bUseArmLengthOffsetRange;
-	RigDefaults.MinimumTargetOffset = BoomDefaults->bUseArmLengthOffsetRange ? BoomDefaults->MinimumTargetOffset : BoomDefaults->TargetOffset;
-	RigDefaults.MaximumTargetOffset = BoomDefaults->bUseArmLengthOffsetRange ? BoomDefaults->MaximumTargetOffset : BoomDefaults->TargetOffset;
-	RigDefaults.MinimumSocketOffset = BoomDefaults->bUseArmLengthOffsetRange ? BoomDefaults->MinimumSocketOffset : BoomDefaults->SocketOffset;
-	RigDefaults.MaximumSocketOffset = BoomDefaults->bUseArmLengthOffsetRange ? BoomDefaults->MaximumSocketOffset : BoomDefaults->SocketOffset;
-	RigDefaults.bDoCollisionTest = BoomDefaults->bDoCollisionTest;
-	RigDefaults.bEnableCameraLag = BoomDefaults->bEnableCameraLag;
-	RigDefaults.CameraLagSpeed = BoomDefaults->CameraLagSpeed;
-	RigDefaults.CameraLagMaxDistance = BoomDefaults->CameraLagMaxDistance;
-	RigDefaults.bEnableCameraRotationLag = BoomDefaults->bEnableCameraRotationLag;
-	RigDefaults.CameraRotationLagSpeed = BoomDefaults->CameraRotationLagSpeed;
-	RigDefaults.MinimumPitch = BoomDefaults->MinimumPitch;
-	RigDefaults.MaximumPitch = BoomDefaults->MaximumPitch;
-	RigDefaults.MinimumYaw = BoomDefaults->MinimumYaw;
-	RigDefaults.MaximumYaw = BoomDefaults->MaximumYaw;
-	RigDefaults.bAllowBoomRoll = BoomDefaults->bAllowBoomRoll;
-	RigDefaults.bUseAimTarget = bDefaultUseAimTarget;
-	RigDefaults.AimMode = DefaultAimMode;
-	RigDefaults.FieldOfView = CameraDefaults->FieldOfView;
-	RigDefaults.CameraAimDampingSpeed = DefaultCameraAimDampingSpeed;
-	RigDefaults.bPreserveAimRoll = bDefaultPreserveAimRoll;
-	RigDefaults.InputRouting = DefaultInputRouting;
-	RigDefaults.ControlRotationSyncPolicy = DefaultControlRotationSyncPolicy;
-	RigDefaults.PawnRotationInterpolationSpeed = DefaultPawnRotationInterpolationSpeed;
-	if (const FGKitCameraPawnRotationPolicy* DefaultPolicy = FindPawnRotationPolicy(DefaultPawnRotationPolicyId))
-		RigDefaults.PawnRotationPolicy = *DefaultPolicy;
-	else
-		RigDefaults.PawnRotationPolicy = MakeLegacyPawnRotationPolicy(DefaultPawnRotationIntent);
-
-	AuthoredBoomRelativeTransform = BoomDefaults->GetRelativeTransform();
-	AuthoredCameraRelativeTransform = CameraDefaults->GetRelativeTransform();
-	CurrentOrbitRotation = SpringArm->GetSocketRotation(USpringArmComponent::SocketName);
-	CurrentControlledCameraRotation = Camera->GetComponentRotation();
-	bAuthoredBoomUsePawnControlRotation = BoomDefaults->bUsePawnControlRotation;
-	bAuthoredBoomInheritPitch = BoomDefaults->bInheritPitch;
-	bAuthoredBoomInheritYaw = BoomDefaults->bInheritYaw;
-	bAuthoredBoomInheritRoll = BoomDefaults->bInheritRoll;
-	bDefaultsCaptured = true;
+	LogOperatorLifecycle(TEXT("EndPlay"), this);
+	ReleaseSpringArmEvaluationOwnership();
+	SetDirectorEvaluationEnabled(false);
+	Super::EndPlay(EndPlayReason);
 }
 
-void UGKitCameraOperatorComponent::RefreshRigDefaults()
+void UGKitCameraOperatorComponent::TickComponent(
+	const float DeltaTime, const ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
-	if (!ResolveReferences()) return;
-	CaptureAuthoredState();
-	bProfileInitialized = false;
+	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	if (bAutoEvaluate && !bDirectorEvaluationOwned) Evaluate(DeltaTime);
+}
+
+void UGKitCameraOperatorComponent::SetOwningController(APlayerController* Controller)
+{
+	OwningController = IsValid(Controller) ? Controller : nullptr;
+	bOwningControllerExplicit = IsValid(Controller);
 	bSnapPending = true;
-	LastEvaluatedFrame = MAX_uint64;
 }
 
-const FGKitCameraOperatorProfile* UGKitCameraOperatorComponent::FindProfile(const FName ModeId) const
+void UGKitCameraOperatorComponent::SetDirectorEvaluationEnabled(
+	const bool bEnabled, const bool bSuppressDebugWhenReleased)
 {
-	if (ModeId.IsNone()) return nullptr;
-	return Profiles.FindByPredicate([ModeId](const FGKitCameraOperatorProfile& Profile)
+	bDirectorDebugSuppressed = !bEnabled && bSuppressDebugWhenReleased;
+	if (bEnabled == bDirectorEvaluationOwned) return;
+	LogOperatorLifecycle(bEnabled ? TEXT("DirectorEvaluationLeaseAcquire") : TEXT("DirectorEvaluationLeaseRelease"), this);
+	if (bEnabled)
 	{
-		return Profile.ModeId == ModeId;
-	});
-}
-
-TArray<FString> UGKitCameraOperatorComponent::GetAvailableModeOptions() const
-{
-	TArray<FString> Result;
-	for (const FGKitCameraOperatorProfile& Profile : Profiles)
-	{
-		if (!Profile.ModeId.IsNone()) Result.AddUnique(Profile.ModeId.ToString());
+		bTickEnabledBeforeDirectorOwnership = HasBegunPlay() ? IsComponentTickEnabled() : bAutoEvaluate;
+		bDirectorEvaluationOwned = true;
+		SetComponentTickEnabled(false);
 	}
-	return Result;
-}
-
-TArray<FString> UGKitCameraOperatorComponent::GetAvailablePawnRotationPolicyOptions() const
-{
-	TArray<FString> Result;
-	for (const FGKitCameraPawnRotationPolicy& Policy : PawnRotationPolicies)
+	else
 	{
-		if (!Policy.ID.IsNone()) Result.AddUnique(Policy.ID.ToString());
+		bDirectorEvaluationOwned = false;
+		SetComponentTickEnabled(HasBegunPlay() ? bTickEnabledBeforeDirectorOwnership : bAutoEvaluate);
 	}
-	return Result;
 }
 
-const FGKitCameraPawnRotationPolicy* UGKitCameraOperatorComponent::FindPawnRotationPolicy(const FName PolicyId) const
+void UGKitCameraOperatorComponent::AcquireSpringArmEvaluationOwnership(UGKitSpringArmComponent* ExpectedArm)
 {
-	return PolicyId.IsNone() ? nullptr : PawnRotationPolicies.FindByPredicate([PolicyId](const FGKitCameraPawnRotationPolicy& Policy)
-	{
-		return Policy.ID == PolicyId;
-	});
+	if (!IsValid(ExpectedArm) || SpringArm.Get() != ExpectedArm) return;
+	if (bOwnsSpringArmTick && EvaluationOwnedArm.Get() == ExpectedArm) return;
+	ReleaseSpringArmEvaluationOwnership();
+	EvaluationOwnedArm = ExpectedArm;
+	bSpringArmTickEnabledBeforeOwnership = ExpectedArm->IsComponentTickEnabled();
+	bOwnsSpringArmTick = true;
+	ExpectedArm->SetComponentTickEnabled(false);
 }
 
-FGKitCameraPawnRotationPolicy UGKitCameraOperatorComponent::MakeLegacyPawnRotationPolicy(const EGKitCameraControlPolicy LegacyPolicy)
+void UGKitCameraOperatorComponent::ReleaseSpringArmEvaluationOwnership()
 {
-	FGKitCameraPawnRotationPolicy Policy;
-	switch (LegacyPolicy)
-	{
-	case EGKitCameraControlPolicy::MovementOriented:
-		Policy.ID = TEXT("MovementAlign");
-		Policy.bOrientRotationToMovement = true;
-		break;
-	case EGKitCameraControlPolicy::CameraFacing:
-		Policy.ID = TEXT("AlwaysAlign");
-		Policy.bUseControllerRotationYaw = true;
-		break;
-	default:
-		Policy.ID = TEXT("Independent");
-		break;
-	}
-	return Policy;
+	if (bOwnsSpringArmTick)
+		if (UGKitSpringArmComponent* Arm = EvaluationOwnedArm.Get())
+			Arm->SetComponentTickEnabled(bSpringArmTickEnabledBeforeOwnership);
+	EvaluationOwnedArm.Reset();
+	bOwnsSpringArmTick = false;
 }
 
-TArray<FName> UGKitCameraOperatorComponent::GetAvailableModeIds() const
+bool UGKitCameraOperatorComponent::ResolveReferences()
 {
-	TArray<FName> Result;
-	for (const FGKitCameraOperatorProfile& Profile : Profiles)
+	AActor* Owner = GetOwner();
+	if (!IsValid(Owner)) return false;
+	const bool bReferenceDefinitionsCurrent = AnchorReferenceCache.IsCurrent(AnchorReference, Owner)
+		&& FocusReferenceCache.IsCurrent(FocusReference, Owner)
+		&& SpringArmReferenceCache.IsCurrent(SpringArmReference, Owner)
+		&& CameraReferenceCache.IsCurrent(CameraReference, Owner)
+		&& ComposerReferenceCache.IsCurrent(ConstraintsComposerReference, Owner);
+	if (bReferenceCacheInitialized && bReferenceDefinitionsCurrent)
 	{
-		if (!Profile.ModeId.IsNone()) Result.AddUnique(Profile.ModeId);
-	}
-	return Result;
-}
-
-FGKitCameraOperatorSettings UGKitCameraOperatorComponent::ResolveProfile(const FGKitCameraOperatorProfile& Profile) const
-{
-	FGKitCameraOperatorSettings Result = RigDefaults;
-	if (Profile.AnchorTracking.bOverride)
-	{
-		Result.bAnchorEnabled = Profile.AnchorTracking.bEnabled;
-		if (Profile.AnchorTracking.bEnabled) Result.AnchorTracking = Profile.AnchorTracking.Settings;
-	}
-	if (Profile.SpringArm.bOverride)
-	{
-		Result.bSpringArmEnabled = Profile.SpringArm.bEnabled;
-		if (Profile.SpringArm.bEnabled)
+		if (Camera.IsValid() && Camera->GetOwner() == Owner)
 		{
-			const FGKitCameraSpringArmOverride& Arm = Profile.SpringArm;
-			Result.ArmRotationMode = Arm.RotationMode;
-			if (Arm.RotationMode == EGKitArmRotationMode::Inherit && Arm.bOverrideRelativeRotation)
-				Result.BoomRelativeRotation = Arm.RelativeRotation.GetNormalized();
-			Result.ArmLength = Arm.ArmLength;
-			Result.MinimumArmLength = Arm.MinimumArmLength;
-			Result.MaximumArmLength = Arm.MaximumArmLength;
-			Result.TargetOffset = Arm.TargetOffset;
-			Result.SocketOffset = Arm.SocketOffset;
-			Result.bDoCollisionTest = Arm.bDoCollisionTest;
-			Result.bEnableCameraLag = Arm.bEnableCameraLag;
-			Result.CameraLagSpeed = Arm.CameraLagSpeed;
-			Result.CameraLagMaxDistance = Arm.CameraLagMaxDistance;
-			Result.bEnableCameraRotationLag = Arm.bEnableCameraRotationLag;
-			Result.CameraRotationLagSpeed = Arm.CameraRotationLagSpeed;
-			Result.MinimumPitch = Arm.MinimumPitch;
-			Result.MaximumPitch = Arm.MaximumPitch;
-			Result.MinimumYaw = Arm.MinimumYaw;
-			Result.MaximumYaw = Arm.MaximumYaw;
-			Result.bAllowBoomRoll = Arm.bAllowBoomRoll;
+			bReferencesResolved = true;
+			bCameraReferenceRecoveryPending = false;
+			return true;
+		}
+		if (!IsCameraReferenceRecoveryPending())
+		{
+			bCameraReferenceRecoveryPending = false;
+			return false;
 		}
 	}
-	if (Profile.Aiming.bOverride)
-	{
-		Result.bAimingEnabled = Profile.Aiming.bEnabled;
-		if (Profile.Aiming.bEnabled)
-		{
-			Result.bUseAimTarget = Profile.Aiming.bUseAimTarget;
-			Result.AimTracking = Profile.Aiming.TrackingSettings;
-		}
-	}
-	if (Profile.Camera.bOverride)
-	{
-		Result.bCameraEnabled = Profile.Camera.bEnabled;
-		if (Profile.Camera.bEnabled)
-		{
-			Result.AimMode = Profile.Camera.AimMode;
-			Result.FieldOfView = Profile.Camera.FieldOfView;
-			Result.CameraOffset = Profile.Camera.CameraOffset;
-			Result.CameraRotationOffset = Profile.Camera.CameraRotationOffset;
-			Result.ControlledCameraRotation = Profile.Camera.ControlledCameraRotation;
-			Result.CameraAimDampingSpeed = Profile.Camera.CameraAimDampingSpeed;
-			Result.bPreserveAimRoll = Profile.Camera.bPreserveAimRoll;
-		}
-	}
-	const bool bHasCameraOffsetRangeOverride = Profile.Camera.bOverride && Profile.Camera.bEnabled
-		&& Profile.Camera.bOverrideArmLengthOffsetRange;
-	if (bHasCameraOffsetRangeOverride)
-	{
-		Result.bUseArmLengthOffsetRange = Profile.Camera.bUseArmLengthOffsetRange;
-		if (Result.bUseArmLengthOffsetRange)
-		{
-			Result.MinimumTargetOffset = Profile.Camera.MinimumTargetOffset;
-			Result.MaximumTargetOffset = Profile.Camera.MaximumTargetOffset;
-			Result.MinimumSocketOffset = Profile.Camera.MinimumSocketOffset;
-			Result.MaximumSocketOffset = Profile.Camera.MaximumSocketOffset;
-		}
-		else
-		{
-			Result.MinimumTargetOffset = Result.MaximumTargetOffset = Result.TargetOffset;
-			Result.MinimumSocketOffset = Result.MaximumSocketOffset = Result.SocketOffset;
-		}
-	}
-	if (Profile.Control.bOverride)
-	{
-		Result.bControlEnabled = Profile.Control.bEnabled;
-		if (Profile.Control.bEnabled)
-		{
-			Result.InputRouting = Profile.Control.InputRouting;
-			Result.ControlRotationSyncPolicy = Profile.Control.ControlRotationSyncPolicy;
-			if (const FGKitCameraPawnRotationPolicy* Policy = FindPawnRotationPolicy(Profile.Control.PawnRotationPolicyId))
-			{
-				Result.PawnRotationPolicy = *Policy;
-			}
-			else
-			{
-				Result.PawnRotationPolicy = MakeLegacyPawnRotationPolicy(Profile.Control.PawnRotationIntent);
-			}
-			Result.PawnRotationInterpolationSpeed = Profile.Control.PawnRotationInterpolationSpeed;
-		}
-	}
-	return Result;
-}
 
-bool UGKitCameraOperatorComponent::SetActiveProfile(const FName ModeId, const float BlendTime)
-{
-	const FGKitCameraOperatorProfile* Profile = FindProfile(ModeId);
-	if (!Profile || !ResolveReferences()) return false;
-	const FGKitCameraOperatorSettings NewSettings = ResolveProfile(*Profile);
-	if (!bProfileInitialized)
+	const bool bHadReferenceCache = bReferenceCacheInitialized;
+	AnchorReferenceCache.ResetWarningForDefinitionChange(AnchorReference);
+	FocusReferenceCache.ResetWarningForDefinitionChange(FocusReference);
+	SpringArmReferenceCache.ResetWarningForDefinitionChange(SpringArmReference);
+	CameraReferenceCache.ResetWarningForDefinitionChange(CameraReference);
+	ComposerReferenceCache.ResetWarningForDefinitionChange(ConstraintsComposerReference);
+	const bool bReferenceDefinitionChanged = bHadReferenceCache
+		&& (!(AnchorReferenceCache.Definition == AnchorReference)
+			|| !(FocusReferenceCache.Definition == FocusReference)
+			|| !(SpringArmReferenceCache.Definition == SpringArmReference)
+			|| !(CameraReferenceCache.Definition == CameraReference)
+			|| !(ComposerReferenceCache.Definition == ConstraintsComposerReference));
+	UGKitCameraTrackingComponent* OldAnchor = Anchor.Get();
+	UGKitCameraTrackingComponent* OldFocus = Focus.Get();
+	UGKitSpringArmComponent* OldSpringArm = SpringArm.Get();
+	UCameraComponent* OldCamera = Camera.Get();
+	UGKitCameraConstraintsComposerComponent* OldComposer = ConstraintsComposer.Get();
+
+	UGKitCameraTrackingComponent* NewAnchor = ResolveOptionalReference<UGKitCameraTrackingComponent>(
+		Owner, AnchorReference, TEXT("Anchor"), AnchorReferenceCache.bWarnedUnresolved);
+	UGKitCameraTrackingComponent* NewFocus = ResolveOptionalReference<UGKitCameraTrackingComponent>(
+		Owner, FocusReference, TEXT("Aim Target"), FocusReferenceCache.bWarnedUnresolved);
+	UGKitSpringArmComponent* NewSpringArm = ResolveOptionalReference<UGKitSpringArmComponent>(
+		Owner, SpringArmReference, TEXT("Spring Arm"), SpringArmReferenceCache.bWarnedUnresolved);
+	UGKitCameraConstraintsComposerComponent* NewComposer = ResolveOptionalReference<UGKitCameraConstraintsComposerComponent>(
+		Owner, ConstraintsComposerReference, TEXT("Constraints Composer"), ComposerReferenceCache.bWarnedUnresolved);
+	UCameraComponent* NewCamera = ResolveOptionalReference<UCameraComponent>(
+		Owner, CameraReference, TEXT("Camera"), CameraReferenceCache.bWarnedUnresolved, false);
+
+	const bool bAnchorChanged = OldAnchor != NewAnchor;
+	const bool bFocusChanged = OldFocus != NewFocus;
+	const bool bSpringArmChanged = OldSpringArm != NewSpringArm;
+	const bool bCameraChanged = OldCamera != NewCamera;
+	const bool bComposerChanged = OldComposer != NewComposer;
+	const bool bComponentSetChanged = !bHadReferenceCache || bReferenceDefinitionChanged || bAnchorChanged || bFocusChanged
+		|| bSpringArmChanged || bCameraChanged || bComposerChanged;
+	if (bSpringArmChanged) ReleaseSpringArmEvaluationOwnership();
+	Anchor = NewAnchor;
+	Focus = NewFocus;
+	SpringArm = NewSpringArm;
+	ConstraintsComposer = NewComposer;
+	Camera = NewCamera;
+	AnchorReferenceCache.Capture(AnchorReference, NewAnchor);
+	FocusReferenceCache.Capture(FocusReference, NewFocus);
+	SpringArmReferenceCache.Capture(SpringArmReference, NewSpringArm);
+	CameraReferenceCache.Capture(CameraReference, NewCamera);
+	ComposerReferenceCache.Capture(ConstraintsComposerReference, NewComposer);
+	bReferenceCacheInitialized = true;
+	bReferencesResolved = IsValid(NewCamera) && NewCamera->GetOwner() == Owner;
+
+	if (bComponentSetChanged && bHadReferenceCache && GKitCameraDiagnostics::IsLifecycleLoggingEnabled())
 	{
-		CurrentSettings = TransitionStartSettings = TargetSettings = NewSettings;
-		ActiveProfileId = ModeId;
-		bProfileInitialized = true;
+		UE_LOG(LogGKitCameraOperator, Log,
+			TEXT("[Lifecycle][Frame=%llu] ReferenceRebind Operator=%s(%p) Owner=%s(%p) Camera=%s(%p)->%s(%p) Anchor=%s(%p)->%s(%p) Aim=%s(%p)->%s(%p) SpringArm=%s(%p)->%s(%p) Composer=%s(%p)->%s(%p)"),
+			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(this), static_cast<const void*>(this),
+			*GetNameSafe(Owner), static_cast<const void*>(Owner),
+			*GetNameSafe(OldCamera), static_cast<const void*>(OldCamera), *GetNameSafe(NewCamera), static_cast<const void*>(NewCamera),
+			*GetNameSafe(OldAnchor), static_cast<const void*>(OldAnchor), *GetNameSafe(NewAnchor), static_cast<const void*>(NewAnchor),
+			*GetNameSafe(OldFocus), static_cast<const void*>(OldFocus), *GetNameSafe(NewFocus), static_cast<const void*>(NewFocus),
+			*GetNameSafe(OldSpringArm), static_cast<const void*>(OldSpringArm), *GetNameSafe(NewSpringArm), static_cast<const void*>(NewSpringArm),
+			*GetNameSafe(OldComposer), static_cast<const void*>(OldComposer), *GetNameSafe(NewComposer), static_cast<const void*>(NewComposer));
+	}
+
+	if (bSpringArmChanged)
+	{
+		DesiredArmLength = -1.0f;
+		if (HasBegunPlay() && SpringArm.IsValid()) AcquireSpringArmEvaluationOwnership(SpringArm.Get());
+	}
+	if (bAnchorChanged && Anchor.IsValid()) Anchor->SnapToTarget();
+	if (bFocusChanged && Focus.IsValid()) Focus->SnapToTarget();
+	if ((bCameraChanged || bFocusChanged || bComposerChanged) && ConstraintsComposer.IsValid())
+		ConstraintsComposer->ResetComposition();
+	if (bComponentSetChanged)
+	{
+		LastEvaluatedFrame = MAX_uint64;
 		bSnapPending = true;
-		return true;
 	}
-	if (ActiveProfileId == ModeId) return true;
 
-	TransitionStartSettings = CurrentSettings;
-	TargetSettings = NewSettings;
-	ProfileBlendTime = FMath::Max(0.0f, BlendTime);
-	ProfileBlendElapsed = 0.0f;
-	ActiveProfileId = ModeId;
-	bArmRestoreInProgress = TransitionStartSettings.ArmRotationMode == EGKitArmRotationMode::Override
-		&& TargetSettings.ArmRotationMode == EGKitArmRotationMode::Inherit;
-	bCameraRestoreInProgress = TransitionStartSettings.AimMode != EGKitCameraAimMode::Inherit
-		&& TargetSettings.AimMode == EGKitCameraAimMode::Inherit;
-	if (bArmRestoreInProgress && SpringArm.IsValid()) CurrentOrbitRotation = SpringArm->GetSocketRotation(USpringArmComponent::SocketName);
-	else if (TransitionStartSettings.ArmRotationMode == EGKitArmRotationMode::Inherit
-		&& TargetSettings.ArmRotationMode == EGKitArmRotationMode::Override && SpringArm.IsValid())
+	if (!bReferencesResolved)
 	{
-		CurrentOrbitRotation = SpringArm->GetSocketRotation(USpringArmComponent::SocketName);
+		if (bHadResolvedCameraReference && !bCameraReferenceRecoveryPending)
+		{
+			bCameraReferenceRecoveryPending = true;
+			CameraReferenceRecoveryExpiresFrame = GFrameCounter + 2;
+		}
+		if (!bWarnedMissingCameraReference)
+		{
+			UE_LOG(LogGKitCameraOperator, Warning, TEXT("Camera Operator on %s requires an explicit Camera Component owned by that source Actor."), *GetNameSafe(Owner));
+			bWarnedMissingCameraReference = true;
+		}
+		return false;
 	}
-	if (bCameraRestoreInProgress && Camera.IsValid()) CameraAimTransitionStart = Camera->GetComponentRotation();
-	if (TargetSettings.AimMode == EGKitCameraAimMode::Controlled
-		&& TransitionStartSettings.AimMode != EGKitCameraAimMode::Controlled)
+	bWarnedMissingCameraReference = false;
+	bHadResolvedCameraReference = true;
+	bCameraReferenceRecoveryPending = false;
+
+	if (APawn* Pawn = Cast<APawn>(Owner))
+		if (!bOwningControllerExplicit) OwningController = Cast<APlayerController>(Pawn->GetController());
+	if (!bAuthoredCameraCaptured || bCameraChanged)
 	{
-		CurrentControlledCameraRotation = TargetSettings.ControlledCameraRotation.IsNearlyZero()
-			? Camera->GetComponentRotation() : TargetSettings.ControlledCameraRotation;
+		AuthoredCameraRelativeTransform = Camera->GetRelativeTransform();
+		AuthoredCameraWorldRotation = Camera->GetComponentQuat();
+		bAuthoredCameraCaptured = true;
 	}
-	bSnapPending = ProfileBlendTime <= 0.0f;
-	if (bSnapPending) CurrentSettings = TargetSettings;
+	if (ConstraintsComposer.IsValid() && !Focus.IsValid() && !bWarnedComposerMissingFocus)
+	{
+		UE_LOG(LogGKitCameraOperator, Warning,
+			TEXT("Constraints Composer on %s requires an optional Focus tracking component; composition is inactive until one is assigned."),
+			*GetNameSafe(Owner));
+		bWarnedComposerMissingFocus = true;
+	}
+	else if (Focus.IsValid())
+	{
+		bWarnedComposerMissingFocus = false;
+	}
+	const bool bExternalNativeControlRotation = SpringArm.IsValid()
+		&& SpringArm->bUsePawnControlRotation && !Cast<APawn>(Owner);
+	if (bExternalNativeControlRotation && !bWarnedExternalPawnControlRotation)
+	{
+		UE_LOG(LogGKitCameraOperator, Warning,
+			TEXT("SpringArm on external camera source %s has Use Pawn Control Rotation enabled, but UE 5.8 only reads ControlRotation from an owning Pawn; use Operator Control Rotation for this external rig."),
+			*GetNameSafe(Owner));
+	}
+	bWarnedExternalPawnControlRotation = bExternalNativeControlRotation;
+	const bool bNativeArmConflict = UsesNativePawnControlRotationArm()
+		&& SpringArm->ArmRotationMode == EGKitArmRotationMode::Override;
+	if (bNativeArmConflict && !bWarnedNativeArmConflict)
+	{
+		UE_LOG(LogGKitCameraOperator, Warning,
+			TEXT("SpringArm on Pawn %s selects both native Pawn Control Rotation and Operator Override. Native ownership takes precedence; disable one rotation writer."),
+			*GetNameSafe(Owner));
+	}
+	bWarnedNativeArmConflict = bNativeArmConflict;
+	const bool bNativeCameraControlRotation = UsesNativePawnControlRotationCamera();
+	if (bNativeCameraControlRotation && AimMode != EGKitCameraAimMode::ControllerControlRotation
+		&& !bWarnedNativeCameraRotationSource)
+	{
+		UE_LOG(LogGKitCameraOperator, Warning,
+			TEXT("Camera Component on Pawn %s uses native Pawn Control Rotation. It overrides Operator rotation at GetCameraView; select Controller Control Rotation as the continuous Rotation Source."),
+			*GetNameSafe(Owner));
+	}
+	bWarnedNativeCameraRotationSource = bNativeCameraControlRotation
+		&& AimMode != EGKitCameraAimMode::ControllerControlRotation;
+	const bool bNativeCameraComposerConflict = bNativeCameraControlRotation && ConstraintsComposer.IsValid();
+	if (bNativeCameraComposerConflict && !bWarnedNativeCameraComposerConflict)
+	{
+		UE_LOG(LogGKitCameraOperator, Warning,
+			TEXT("Constraints Composer on %s cannot own the final POV while a native Pawn Control Rotation Camera Component overwrites orientation during GetCameraView; use an Operator-owned camera rotation for composed views."),
+			*GetNameSafe(Owner));
+	}
+	bWarnedNativeCameraComposerConflict = bNativeCameraComposerConflict;
+	if (HasBegunPlay() && SpringArm.IsValid()) AcquireSpringArmEvaluationOwnership(SpringArm.Get());
 	return true;
 }
 
-FGKitCameraOperatorSettings UGKitCameraOperatorComponent::BlendSettings(
-	const FGKitCameraOperatorSettings& A, const FGKitCameraOperatorSettings& B, const float Alpha)
+bool UGKitCameraOperatorComponent::UsesControllerRotation() const
 {
-	FGKitCameraOperatorSettings R = Alpha < 1.0f ? A : B;
-	R.AnchorTracking = BlendTracking(A.AnchorTracking, B.AnchorTracking, Alpha);
-	R.AimTracking = BlendTracking(A.AimTracking, B.AimTracking, Alpha);
-	R.BoomRelativeRotation = FQuat::Slerp(A.BoomRelativeRotation.Quaternion(), B.BoomRelativeRotation.Quaternion(), Alpha)
-		.Rotator().GetNormalized();
-	R.ArmLength = BlendFloat(A.ArmLength, B.ArmLength, Alpha);
-	R.MinimumArmLength = BlendFloat(A.MinimumArmLength, B.MinimumArmLength, Alpha);
-	R.MaximumArmLength = BlendFloat(A.MaximumArmLength, B.MaximumArmLength, Alpha);
-	R.TargetOffset = BlendVector(A.TargetOffset, B.TargetOffset, Alpha);
-	R.SocketOffset = BlendVector(A.SocketOffset, B.SocketOffset, Alpha);
-	const FVector AMinTarget = A.bUseArmLengthOffsetRange ? A.MinimumTargetOffset : A.TargetOffset;
-	const FVector AMaxTarget = A.bUseArmLengthOffsetRange ? A.MaximumTargetOffset : A.TargetOffset;
-	const FVector BMinTarget = B.bUseArmLengthOffsetRange ? B.MinimumTargetOffset : B.TargetOffset;
-	const FVector BMaxTarget = B.bUseArmLengthOffsetRange ? B.MaximumTargetOffset : B.TargetOffset;
-	const FVector AMinSocket = A.bUseArmLengthOffsetRange ? A.MinimumSocketOffset : A.SocketOffset;
-	const FVector AMaxSocket = A.bUseArmLengthOffsetRange ? A.MaximumSocketOffset : A.SocketOffset;
-	const FVector BMinSocket = B.bUseArmLengthOffsetRange ? B.MinimumSocketOffset : B.SocketOffset;
-	const FVector BMaxSocket = B.bUseArmLengthOffsetRange ? B.MaximumSocketOffset : B.SocketOffset;
-	R.bUseArmLengthOffsetRange = A.bUseArmLengthOffsetRange || B.bUseArmLengthOffsetRange;
-	R.MinimumTargetOffset = BlendVector(AMinTarget, BMinTarget, Alpha);
-	R.MaximumTargetOffset = BlendVector(AMaxTarget, BMaxTarget, Alpha);
-	R.MinimumSocketOffset = BlendVector(AMinSocket, BMinSocket, Alpha);
-	R.MaximumSocketOffset = BlendVector(AMaxSocket, BMaxSocket, Alpha);
-	R.CameraLagSpeed = BlendFloat(A.CameraLagSpeed, B.CameraLagSpeed, Alpha);
-	R.CameraLagMaxDistance = BlendFloat(A.CameraLagMaxDistance, B.CameraLagMaxDistance, Alpha);
-	R.CameraRotationLagSpeed = BlendFloat(A.CameraRotationLagSpeed, B.CameraRotationLagSpeed, Alpha);
-	R.MinimumPitch = BlendFloat(A.MinimumPitch, B.MinimumPitch, Alpha);
-	R.MaximumPitch = BlendFloat(A.MaximumPitch, B.MaximumPitch, Alpha);
-	R.MinimumYaw = BlendFloat(A.MinimumYaw, B.MinimumYaw, Alpha);
-	R.MaximumYaw = BlendFloat(A.MaximumYaw, B.MaximumYaw, Alpha);
-	R.FieldOfView = BlendFloat(A.FieldOfView, B.FieldOfView, Alpha);
-	R.CameraOffset = BlendVector(A.CameraOffset, B.CameraOffset, Alpha);
-	R.CameraRotationOffset = BlendRotator(A.CameraRotationOffset, B.CameraRotationOffset, Alpha);
-	R.ControlledCameraRotation = BlendRotator(A.ControlledCameraRotation, B.ControlledCameraRotation, Alpha);
-	R.CameraAimDampingSpeed = BlendFloat(A.CameraAimDampingSpeed, B.CameraAimDampingSpeed, Alpha);
-	R.PawnRotationInterpolationSpeed = BlendFloat(A.PawnRotationInterpolationSpeed, B.PawnRotationInterpolationSpeed, Alpha);
-	R.ArmRotationMode = Alpha < 1.0f ? A.ArmRotationMode : B.ArmRotationMode;
-	R.AimMode = B.AimMode;
-	R.InputRouting = B.InputRouting;
-	R.ControlRotationSyncPolicy = B.ControlRotationSyncPolicy;
-	R.PawnRotationPolicy = Alpha < 1.0f ? A.PawnRotationPolicy : B.PawnRotationPolicy;
-	return R;
+	return AimMode == EGKitCameraAimMode::ControllerControlRotation
+		|| UsesNativePawnControlRotationArm() || UsesNativePawnControlRotationCamera();
 }
 
-void UGKitCameraOperatorComponent::ApplyProfile(const float DeltaTime, const bool bForceSnap)
+bool UGKitCameraOperatorComponent::UsesNativePawnControlRotationArm() const
 {
-	if (!bProfileInitialized)
-	{
-		const FGKitCameraOperatorProfile* Initial = FindProfile(DefaultModeId);
-		if (!Initial)
-		{
-			UE_LOG(LogTemp, Error, TEXT("%s Camera Operator requires Default Mode '%s' to be present in Modes."),
-				*GetNameSafe(GetOwner()), *DefaultModeId.ToString());
-			return;
-		}
-		CurrentSettings = TransitionStartSettings = TargetSettings = ResolveProfile(*Initial);
-		ActiveProfileId = Initial->ModeId;
-		bProfileInitialized = true;
-	}
-	if (bForceSnap) ProfileBlendElapsed = ProfileBlendTime;
-	else if (ProfileBlendElapsed < ProfileBlendTime)
-		ProfileBlendElapsed = FMath::Min(ProfileBlendTime, ProfileBlendElapsed + FMath::Max(0.0f, DeltaTime));
-
-	const float LinearAlpha = ProfileBlendTime > 0.0f ? FMath::Clamp(ProfileBlendElapsed / ProfileBlendTime, 0.0f, 1.0f) : 1.0f;
-	CurrentSettings = BlendSettings(TransitionStartSettings, TargetSettings, FMath::SmoothStep(0.0f, 1.0f, LinearAlpha));
-	if (LinearAlpha >= 1.0f)
-	{
-		CurrentSettings = TargetSettings;
-		if (bArmRestoreInProgress)
-		{
-			SpringArm->bUsePawnControlRotation = bAuthoredBoomUsePawnControlRotation;
-			SpringArm->bInheritPitch = bAuthoredBoomInheritPitch;
-			SpringArm->bInheritYaw = bAuthoredBoomInheritYaw;
-			SpringArm->bInheritRoll = bAuthoredBoomInheritRoll;
-			FTransform RestoredBoomTransform = AuthoredBoomRelativeTransform;
-			RestoredBoomTransform.SetRotation(CurrentSettings.BoomRelativeRotation.Quaternion());
-			SpringArm->SetRelativeTransform(RestoredBoomTransform);
-			bArmRestoreInProgress = false;
-		}
-		bCameraRestoreInProgress = false;
-	}
+	return SpringArm.IsValid() && SpringArm->bUsePawnControlRotation
+		&& Cast<APawn>(SpringArm->GetOwner()) != nullptr;
 }
 
-void UGKitCameraOperatorComponent::ApplyTrackingAndBoom(const float DeltaTime, const bool bForceSnap)
+bool UGKitCameraOperatorComponent::UsesNativePawnControlRotationCamera() const
 {
-	if (!bReferencesResolved) return;
-	CameraAnchor->TrackingSettings = CurrentSettings.AnchorTracking;
-	AimTarget->TrackingSettings = CurrentSettings.AimTracking;
-	const float MinProfileArm = FMath::Min(CurrentSettings.MinimumArmLength, CurrentSettings.MaximumArmLength);
-	const float MaxProfileArm = FMath::Max(CurrentSettings.MinimumArmLength, CurrentSettings.MaximumArmLength);
-	const float ZoomAlpha = MaxProfileArm > MinProfileArm
-		? FMath::Clamp((CurrentSettings.ArmLength + ZoomOffset - MinProfileArm) / (MaxProfileArm - MinProfileArm), 0.0f, 1.0f) : 1.0f;
-	CameraAnchor->SetNormalizedZoomAlpha(ZoomAlpha);
-	AimTarget->SetNormalizedZoomAlpha(ZoomAlpha);
-	const FTransform AnchorTransform = CurrentSettings.bAnchorEnabled
-		? CameraAnchor->EvaluateTracking(DeltaTime, bForceSnap) : CameraAnchor->GetComponentTransform();
-	if (CurrentSettings.bAimingEnabled) AimTarget->EvaluateTracking(DeltaTime, bForceSnap);
+	return Camera.IsValid() && Camera->bUsePawnControlRotation
+		&& Cast<APawn>(Camera->GetOwner()) != nullptr;
+}
 
-	SpringArm->ArmRotationMode = CurrentSettings.ArmRotationMode;
-	SpringArm->TargetOffset = CurrentSettings.TargetOffset;
-	SpringArm->SocketOffset = CurrentSettings.SocketOffset;
-	SpringArm->bUseArmLengthOffsetRange = CurrentSettings.bUseArmLengthOffsetRange;
-	SpringArm->MinimumTargetOffset = CurrentSettings.MinimumTargetOffset;
-	SpringArm->MaximumTargetOffset = CurrentSettings.MaximumTargetOffset;
-	SpringArm->MinimumSocketOffset = CurrentSettings.MinimumSocketOffset;
-	SpringArm->MaximumSocketOffset = CurrentSettings.MaximumSocketOffset;
-	SpringArm->bDoCollisionTest = CurrentSettings.bDoCollisionTest;
-	SpringArm->bEnableCameraLag = CurrentSettings.bEnableCameraLag;
-	SpringArm->CameraLagSpeed = CurrentSettings.CameraLagSpeed;
-	SpringArm->CameraLagMaxDistance = CurrentSettings.CameraLagMaxDistance;
-	SpringArm->bEnableCameraRotationLag = CurrentSettings.bEnableCameraRotationLag;
-	SpringArm->CameraRotationLagSpeed = CurrentSettings.CameraRotationLagSpeed;
-	SpringArm->MinimumPitch = CurrentSettings.MinimumPitch;
-	SpringArm->MaximumPitch = CurrentSettings.MaximumPitch;
-	SpringArm->MinimumYaw = CurrentSettings.MinimumYaw;
-	SpringArm->MaximumYaw = CurrentSettings.MaximumYaw;
-	SpringArm->bAllowBoomRoll = CurrentSettings.bAllowBoomRoll;
-	SpringArm->SetCollisionIgnoredActor(CameraAnchor->TargetActor);
+bool UGKitCameraOperatorComponent::UsesOperatorArmOrbit() const
+{
+	return SpringArm.IsValid() && SpringArm->ArmRotationMode == EGKitArmRotationMode::Override
+		&& !UsesNativePawnControlRotationArm();
+}
 
-	const float MinArm = FMath::Min(CurrentSettings.MinimumArmLength, CurrentSettings.MaximumArmLength);
-	const float MaxArm = FMath::Max(CurrentSettings.MinimumArmLength, CurrentSettings.MaximumArmLength);
-	const float DesiredArm = FMath::Clamp(CurrentSettings.ArmLength + ZoomOffset, MinArm, MaxArm);
-	const bool bOverride = CurrentSettings.ArmRotationMode == EGKitArmRotationMode::Override || bArmRestoreInProgress;
-	if (bOverride)
+void UGKitCameraOperatorComponent::InitializeForPawn(APawn* Pawn, APlayerController* Controller, const bool bSnap)
+{
+	LogOperatorLifecycle(TEXT("InitializeForPawn"), this);
+	if (!ResolveReferences()) return;
+	OwningController = IsValid(Controller) ? Controller
+		: (IsValid(Pawn) ? Cast<APlayerController>(Pawn->GetController()) : nullptr);
+	bOwningControllerExplicit = IsValid(Controller);
+	FRotator InitialRotation = GetAuthoredCameraWorldRotation().Rotator();
+	switch (InitialOrientationSource)
 	{
-		SpringArm->bUsePawnControlRotation = false;
-		// The Operator writes an Anchor-relative boom rotation. Preserve component/parent composition
-		// so SpringArm's socket uses that world rotation without reading Controller rotation.
-		SpringArm->bInheritPitch = true;
-		SpringArm->bInheritYaw = true;
-		SpringArm->bInheritRoll = true;
-		if (bArmRestoreInProgress)
-		{
-			const FQuat DesiredRotation = (AnchorTransform.GetRotation() * CurrentSettings.BoomRelativeRotation.Quaternion()).GetNormalized();
-			const float Alpha = ProfileBlendTime > 0.0f ? FMath::Clamp(ProfileBlendElapsed / ProfileBlendTime, 0.0f, 1.0f) : 1.0f;
-			const FQuat BlendedWorldRotation = FQuat::Slerp(CurrentOrbitRotation.Quaternion(), DesiredRotation,
-				FMath::SmoothStep(0.0f, 1.0f, Alpha));
-			SpringArm->SetRelativeRotation((AnchorTransform.GetRotation().Inverse() * BlendedWorldRotation).Rotator());
-		}
-		else
-		{
-			CurrentOrbitRotation.Pitch = FMath::Clamp(CurrentOrbitRotation.Pitch,
-				FMath::Min(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch),
-				FMath::Max(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch));
-			if (!CurrentSettings.bAllowBoomRoll) CurrentOrbitRotation.Roll = 0.0f;
-			SpringArm->SetRelativeRotation((AnchorTransform.GetRotation().Inverse() * CurrentOrbitRotation.Quaternion()).Rotator());
-		}
+	case EGKitCameraInitialOrientationSource::PawnYaw:
+		if (IsValid(Pawn)) InitialRotation = FRotator(0.0f, Pawn->GetActorRotation().Yaw, 0.0f);
+		break;
+	case EGKitCameraInitialOrientationSource::ControlRotation:
+		if (IsValid(Controller)) InitialRotation = Controller->GetControlRotation();
+		break;
+	case EGKitCameraInitialOrientationSource::TrackedTargetRotation:
+		if (Anchor.IsValid() && Anchor->HasValidTrackingSource())
+			InitialRotation = Anchor->EvaluateTracking(0.0f, true).Rotator();
+		break;
+	case EGKitCameraInitialOrientationSource::PreserveView:
+		InitialRotation = GetLogicalLookRotation();
+		break;
+	case EGKitCameraInitialOrientationSource::AuthoredWorld:
+	default:
+		break;
+	}
+	if (UsesOperatorArmOrbit())
+	{
+		const FQuat CameraRelative = AuthoredCameraRelativeTransform.GetRotation();
+		const FQuat DesiredArmWorld = AimMode == EGKitCameraAimMode::ControllerControlRotation && IsValid(Controller)
+			? Controller->GetControlRotation().Quaternion()
+			: (InitialRotation.Quaternion() * CameraRelative.Inverse()).GetNormalized();
+		const FQuat ParentWorld = SpringArm->GetAttachParent() ? SpringArm->GetAttachParent()->GetComponentQuat() : FQuat::Identity;
+		SpringArm->SetRelativeRotation((ParentWorld.Inverse() * DesiredArmWorld).Rotator());
+		LogicalViewRotation = InitialRotation;
+		ControlledCameraRotation = FRotator::ZeroRotator;
+		bHasLogicalRotation = false;
 	}
 	else
 	{
-		SpringArm->bUsePawnControlRotation = bAuthoredBoomUsePawnControlRotation;
-		SpringArm->bInheritPitch = bAuthoredBoomInheritPitch;
-		SpringArm->bInheritYaw = bAuthoredBoomInheritYaw;
-		SpringArm->bInheritRoll = bAuthoredBoomInheritRoll;
-		const FRotator DesiredRelativeRotation = CurrentSettings.BoomRelativeRotation.GetNormalized();
-		if (!SpringArm->GetRelativeRotation().Equals(DesiredRelativeRotation, 0.01f))
-			SpringArm->SetRelativeRotation(DesiredRelativeRotation);
+		LogicalViewRotation = InitialRotation;
+		ControlledCameraRotation = LogicalViewRotation;
+		bHasLogicalRotation = true;
 	}
-
-	if (CurrentSettings.bSpringArmEnabled)
-		SpringArm->UpdateCameraArm(DeltaTime, bForceSnap, DesiredArm);
+	ResetTransientState();
+	Evaluate(0.0f, bSnap);
 }
 
-void UGKitCameraOperatorComponent::ApplyCamera(const float DeltaTime, const bool bForceSnap)
+void UGKitCameraOperatorComponent::ReinitializeForPawn(APawn* Pawn, APlayerController* Controller)
 {
-	if (!bReferencesResolved) return;
-	if (!CurrentSettings.bCameraEnabled)
+	LogOperatorLifecycle(TEXT("ReinitializeForPawn"), this);
+	ResolveReferences();
+	if (bAlignControlRotationOnReinitialize
+		&& IsValid(Controller) && Controller->IsLocalController()
+		&& InitialOrientationSource != EGKitCameraInitialOrientationSource::ControlRotation)
 	{
-		Camera->SetRelativeTransform(AuthoredCameraRelativeTransform);
-		Camera->FieldOfView = RigDefaults.FieldOfView;
-		return;
-	}
-
-	Camera->SetRelativeLocation(AuthoredCameraRelativeTransform.GetLocation() + CurrentSettings.CameraOffset);
-	const FQuat AuthoredRelativeRotation = (AuthoredCameraRelativeTransform.GetRotation()
-		* CurrentSettings.CameraRotationOffset.Quaternion()).GetNormalized();
-	const FQuat InheritedWorldRotation = (SpringArm->GetSocketTransform(
-		Camera->GetAttachSocketName(), ERelativeTransformSpace::RTS_World).GetRotation() * AuthoredRelativeRotation).GetNormalized();
-
-	if (bCameraRestoreInProgress)
-	{
-		const float Alpha = ProfileBlendTime > 0.0f ? FMath::Clamp(ProfileBlendElapsed / ProfileBlendTime, 0.0f, 1.0f) : 1.0f;
-		Camera->SetWorldRotation(FQuat::Slerp(CameraAimTransitionStart.Quaternion(), InheritedWorldRotation,
-			FMath::SmoothStep(0.0f, 1.0f, Alpha)));
-	}
-	else if (CurrentSettings.AimMode == EGKitCameraAimMode::LookAt
-		&& CurrentSettings.bAimingEnabled && CurrentSettings.bUseAimTarget)
-	{
-		const FVector Direction = AimTarget->GetResolvedWorldTransform().GetLocation() - Camera->GetComponentLocation();
-		if (!Direction.ContainsNaN() && Direction.SizeSquared() > UE_KINDA_SMALL_NUMBER)
+		FRotator Alignment = GetAuthoredCameraWorldRotation().Rotator();
+		switch (InitialOrientationSource)
 		{
-			FRotator LookRotation = Direction.Rotation();
-			LookRotation.Yaw += CurrentSettings.CameraRotationOffset.Yaw;
-			LookRotation.Pitch = FMath::Clamp(LookRotation.Pitch + CurrentSettings.CameraRotationOffset.Pitch,
-				FMath::Min(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch),
-				FMath::Max(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch));
-			const FRotator InheritedRotation = InheritedWorldRotation.Rotator();
-			LookRotation.Roll = CurrentSettings.bPreserveAimRoll
-				? InheritedRotation.Roll + CurrentSettings.CameraRotationOffset.Roll : CurrentSettings.CameraRotationOffset.Roll;
-			const float Speed = FMath::Max(0.0f, CurrentSettings.CameraAimDampingSpeed);
-			const FRotator Smoothed = bForceSnap || Speed <= 0.0f ? LookRotation
-				: FMath::RInterpTo(Camera->GetComponentRotation(), LookRotation, DeltaTime, Speed);
-			Camera->SetWorldRotation(Smoothed);
+		case EGKitCameraInitialOrientationSource::PawnYaw:
+			if (IsValid(Pawn)) Alignment = FRotator(0.0f, Pawn->GetActorRotation().Yaw, 0.0f);
+			break;
+		case EGKitCameraInitialOrientationSource::TrackedTargetRotation:
+			if (Anchor.IsValid() && Anchor->HasValidTrackingSource()) Alignment = Anchor->EvaluateTracking(0.0f, true).Rotator();
+			break;
+		case EGKitCameraInitialOrientationSource::PreserveView:
+			Alignment = GetLogicalLookRotation();
+			break;
+		case EGKitCameraInitialOrientationSource::AuthoredWorld:
+		default:
+			break;
+		}
+		if (AimMode == EGKitCameraAimMode::ControllerControlRotation
+			&& !UsesNativePawnControlRotationCamera()
+			&& InitialOrientationSource != EGKitCameraInitialOrientationSource::PreserveView)
+		{
+			// InitialOrientationSource describes the desired camera view. Remove the authored local camera offset
+			// once when rebasing so the continuous Controller source reproduces that view after applying the offset.
+			Alignment = (Alignment.Quaternion() * AuthoredCameraRelativeTransform.GetRotation().Inverse()).Rotator();
+		}
+		if (!Alignment.ContainsNaN()) Controller->SetControlRotation(Alignment);
+	}
+	InitializeForPawn(Pawn, Controller, true);
+}
+
+bool UGKitCameraOperatorComponent::SetAnchorTarget(const FGKitCameraTarget& Target, const bool bSnap)
+{
+	if (!ResolveReferences() || !Anchor.IsValid()) return false;
+	const bool bClear = !Target.bUseWorldTransform && Target.Actor == nullptr
+		&& Target.Component == nullptr && Target.Socket.IsNone();
+	if (!bClear && !IsTargetValidInWorld(Target, GetWorld())) return false;
+	ApplyTarget(Anchor.Get(), bClear ? EGKitCameraTargetAction::Clear : EGKitCameraTargetAction::Set, Target, bSnap);
+	bSnapPending |= bSnap;
+	if (!bDirectorEvaluationOwned) Evaluate(0.0f, bSnap);
+	return true;
+}
+
+bool UGKitCameraOperatorComponent::SetAimTarget(const FGKitCameraTarget& Target, const bool bSnap)
+{
+	if (!ResolveReferences() || !Focus.IsValid()) return false;
+	const bool bClear = !Target.bUseWorldTransform && Target.Actor == nullptr
+		&& Target.Component == nullptr && Target.Socket.IsNone();
+	if (!bClear && !IsTargetValidInWorld(Target, GetWorld())) return false;
+	ApplyTarget(Focus.Get(), bClear ? EGKitCameraTargetAction::Clear : EGKitCameraTargetAction::Set, Target, bSnap);
+	bSnapPending |= bSnap;
+	if (!bDirectorEvaluationOwned) Evaluate(0.0f, bSnap);
+	return true;
+}
+
+bool UGKitCameraOperatorComponent::SetAimWorldPoint(const FVector WorldPoint, const bool bSnap)
+{
+	if (WorldPoint.ContainsNaN()) return false;
+	FGKitCameraTarget Target;
+	Target.bUseWorldTransform = true;
+	Target.WorldTransform.SetLocation(WorldPoint);
+	return SetAimTarget(Target, bSnap);
+}
+
+FGKitCameraOperatorRuntimeState UGKitCameraOperatorComponent::CaptureRuntimeState() const
+{
+	FGKitCameraOperatorRuntimeState State;
+	State.LogicalViewRotation = LogicalViewRotation;
+	State.ControlledCameraRotation = ControlledCameraRotation;
+	State.AimRotation = AimRotation;
+	State.bHasLogicalRotation = bHasLogicalRotation;
+	if (SpringArm.IsValid())
+	{
+		if (!UsesNativePawnControlRotationArm())
+		{
+			State.SpringArmRelativeRotation = SpringArm->GetRelativeRotation();
+		}
+		State.ArmLength = DesiredArmLength >= 0.0f ? DesiredArmLength : SpringArm->TargetArmLength;
+	}
+	if (ConstraintsComposer.IsValid())
+	{
+		State.ScreenPosition = ConstraintsComposer->ScreenPosition;
+		State.ComposerRotation = ConstraintsComposer->GetResolvedCompositionRotation();
+		State.bComposerInitialized = ConstraintsComposer->IsCompositionInitialized();
+	}
+	State.bValid = true;
+	return State;
+}
+
+void UGKitCameraOperatorComponent::ResumeRuntimeState(const FGKitCameraOperatorRuntimeState& State)
+{
+	if (!State.bValid || !ResolveReferences()) return;
+	LogicalViewRotation = State.LogicalViewRotation;
+	ControlledCameraRotation = State.ControlledCameraRotation;
+	AimRotation = State.AimRotation;
+	bHasLogicalRotation = State.bHasLogicalRotation;
+	if (SpringArm.IsValid() && !UsesNativePawnControlRotationArm())
+	{
+		SpringArm->SetRelativeRotation(State.SpringArmRelativeRotation);
+	}
+	if (SpringArm.IsValid())
+	{
+		if (FMath::IsFinite(State.ArmLength) && State.ArmLength >= 0.0f)
+		{
+			DesiredArmLength = FMath::Clamp(State.ArmLength,
+				FMath::Min(SpringArm->MinimumArmLength, SpringArm->MaximumArmLength),
+				FMath::Max(SpringArm->MinimumArmLength, SpringArm->MaximumArmLength));
 		}
 	}
-	else if (CurrentSettings.AimMode == EGKitCameraAimMode::Controlled)
+	if (ConstraintsComposer.IsValid())
 	{
-		CurrentControlledCameraRotation.Pitch = FMath::Clamp(CurrentControlledCameraRotation.Pitch,
-			FMath::Min(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch),
-			FMath::Max(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch));
-		Camera->SetWorldRotation(CurrentControlledCameraRotation.GetNormalized());
+		ConstraintsComposer->SetScreenPosition(State.ScreenPosition);
+		ConstraintsComposer->RestoreCompositionState(State.ComposerRotation, State.bComposerInitialized);
+	}
+	ResetTransientState();
+	if (FMath::IsFinite(State.ArmLength) && State.ArmLength >= 0.0f) DesiredArmLength = State.ArmLength;
+	if (ConstraintsComposer.IsValid())
+		ConstraintsComposer->RestoreCompositionState(State.ComposerRotation, State.bComposerInitialized);
+	if (Anchor.IsValid()) Anchor->EvaluateTracking(0.0f, true);
+	if (Focus.IsValid()) Focus->EvaluateTracking(0.0f, true);
+	if (SpringArm.IsValid()) SpringArm->UpdateCameraArm(0.0f, true, DesiredArmLength >= 0.0f ? DesiredArmLength : SpringArm->TargetArmLength);
+	bSnapPending = false;
+	LastEvaluatedFrame = MAX_uint64;
+	Evaluate(0.0f, false);
+}
+
+void UGKitCameraOperatorComponent::ApplyTarget(UGKitCameraTrackingComponent* Track,
+	const EGKitCameraTargetAction Action, const FGKitCameraTarget& Target, const bool bSnap)
+{
+	if (!IsValid(Track) || Action == EGKitCameraTargetAction::Keep) return;
+	Track->ApplyTarget(Target, Action, bSnap);
+}
+
+FGKitCameraTarget UGKitCameraOperatorComponent::CaptureTarget(const UGKitCameraTrackingComponent* Track,
+	EGKitCameraTargetAction& OutAction) const
+{
+	if (IsValid(Track)) return Track->CaptureTarget(OutAction);
+	OutAction = EGKitCameraTargetAction::Clear;
+	return FGKitCameraTarget();
+}
+
+bool UGKitCameraOperatorComponent::ApplyActivation(const FGKitCameraActivation& Activation, const bool bSnap)
+{
+	if (!ResolveReferences()) return false;
+	if ((Activation.AnchorAction == EGKitCameraTargetAction::Set && !Anchor.IsValid())
+		|| (Activation.FocusAction == EGKitCameraTargetAction::Set && !Focus.IsValid())) return false;
+	ApplyTarget(Anchor.Get(), Activation.AnchorAction, Activation.Anchor, bSnap);
+	ApplyTarget(Focus.Get(), Activation.FocusAction, Activation.Focus, bSnap);
+	bSnapPending |= bSnap;
+	return true;
+}
+
+FGKitCameraActivation UGKitCameraOperatorComponent::CaptureActivation() const
+{
+	FGKitCameraActivation Result;
+	Result.Anchor = CaptureTarget(Anchor.Get(), Result.AnchorAction);
+	Result.Focus = CaptureTarget(Focus.Get(), Result.FocusAction);
+	return Result;
+}
+
+void UGKitCameraOperatorComponent::SetLogicalViewRotation(const FRotator Rotation, const bool bSnap)
+{
+	if (Rotation.ContainsNaN()) return;
+	if (UsesOperatorArmOrbit())
+	{
+		const FQuat CameraRelative = Camera.IsValid() ? AuthoredCameraRelativeTransform.GetRotation() : FQuat::Identity;
+		const FQuat DesiredArmWorld = (Rotation.Quaternion() * CameraRelative.Inverse()).GetNormalized();
+		const FQuat ParentWorld = SpringArm->GetAttachParent() ? SpringArm->GetAttachParent()->GetComponentQuat() : FQuat::Identity;
+		SpringArm->SetRelativeRotation((ParentWorld.Inverse() * DesiredArmWorld).Rotator());
+		LogicalViewRotation = Rotation.GetNormalized();
+		bHasLogicalRotation = false;
 	}
 	else
 	{
-		Camera->SetRelativeRotation(AuthoredRelativeRotation);
+		LogicalViewRotation = Rotation.GetNormalized();
+		ControlledCameraRotation = LogicalViewRotation;
+		bHasLogicalRotation = true;
 	}
-	Camera->FieldOfView = FMath::Clamp(CurrentSettings.FieldOfView, 1.0f, 179.0f);
+	bSnapPending |= bSnap;
+}
+
+FRotator UGKitCameraOperatorComponent::GetLogicalLookRotation() const
+{
+	if (UsesNativePawnControlRotationCamera())
+		return OwningController.IsValid() ? OwningController->GetControlRotation() : AuthoredCameraWorldRotation.Rotator();
+	if (AimMode == EGKitCameraAimMode::LookAtFocus) return AimRotation;
+	if (AimMode == EGKitCameraAimMode::ControllerControlRotation)
+		return OwningController.IsValid() ? OwningController->GetControlRotation() : AuthoredCameraWorldRotation.Rotator();
+	if (UsesOperatorArmOrbit())
+	{
+		return (SpringArm->GetComponentQuat() * AuthoredCameraRelativeTransform.GetRotation()).Rotator();
+	}
+	if (AimMode == EGKitCameraAimMode::Controlled && bHasLogicalRotation)
+		return ControlledCameraRotation;
+	return GetAuthoredCameraWorldRotation().Rotator();
+}
+
+void UGKitCameraOperatorComponent::AddLookInput(const FVector2D DeltaDegrees)
+{
+	if (DeltaDegrees.ContainsNaN() || AimMode != EGKitCameraAimMode::Controlled) return;
+	if (!bHasLogicalRotation)
+	{
+		LogicalViewRotation = UsesOperatorArmOrbit()
+			? (SpringArm->GetComponentQuat() * AuthoredCameraRelativeTransform.GetRotation()).Rotator()
+			: (Camera.IsValid() ? Camera->GetComponentRotation() : FRotator::ZeroRotator);
+		ControlledCameraRotation = LogicalViewRotation;
+		if (!UsesOperatorArmOrbit()) bHasLogicalRotation = true;
+	}
+	LogicalViewRotation.Yaw = FRotator::NormalizeAxis(LogicalViewRotation.Yaw + DeltaDegrees.X);
+	LogicalViewRotation.Pitch = FMath::Clamp(FRotator::NormalizeAxis(LogicalViewRotation.Pitch + DeltaDegrees.Y), -89.0f, 89.0f);
+	if (UsesOperatorArmOrbit())
+	{
+		const FRotator Current = SpringArm->GetRelativeRotation();
+		const FRotator RelativeRotation(
+			FMath::Clamp(FRotator::NormalizeAxis(Current.Pitch + DeltaDegrees.Y), SpringArm->MinimumPitch, SpringArm->MaximumPitch),
+			FMath::Clamp(FRotator::NormalizeAxis(Current.Yaw + DeltaDegrees.X), SpringArm->MinimumYaw, SpringArm->MaximumYaw),
+			SpringArm->bAllowBoomRoll ? Current.Roll : 0.0f);
+		SpringArm->SetRelativeRotation(RelativeRotation);
+		LogicalViewRotation = (SpringArm->GetComponentQuat() * AuthoredCameraRelativeTransform.GetRotation()).Rotator();
+	}
+	else
+	{
+		ControlledCameraRotation = LogicalViewRotation;
+	}
+}
+
+void UGKitCameraOperatorComponent::AddZoomInput(const float Axis)
+{
+	if (!FMath::IsFinite(Axis) || !SpringArm.IsValid()) return;
+	if (DesiredArmLength < 0.0f) DesiredArmLength = SpringArm->TargetArmLength;
+	DesiredArmLength = FMath::Clamp(DesiredArmLength - Axis * ZoomUnitsPerInput,
+		FMath::Min(SpringArm->MinimumArmLength, SpringArm->MaximumArmLength),
+		FMath::Max(SpringArm->MinimumArmLength, SpringArm->MaximumArmLength));
+}
+
+void UGKitCameraOperatorComponent::ReceiveLook_Implementation(const FVector2D DeltaDegrees)
+{
+	AddLookInput(DeltaDegrees);
+}
+
+void UGKitCameraOperatorComponent::ReceiveZoom_Implementation(const float Axis)
+{
+	AddZoomInput(Axis);
+}
+
+FQuat UGKitCameraOperatorComponent::GetAuthoredCameraWorldRotation() const
+{
+	if (!Camera.IsValid()) return AuthoredCameraWorldRotation;
+	if (USceneComponent* Parent = Camera->GetAttachParent())
+	{
+		const FTransform ParentSocket = Parent->GetSocketTransform(Camera->GetAttachSocketName(), RTS_World);
+		return (ParentSocket.GetRotation() * AuthoredCameraRelativeTransform.GetRotation()).GetNormalized();
+	}
+	return AuthoredCameraWorldRotation;
+}
+
+FQuat UGKitCameraOperatorComponent::ResolveBaseAim(const FVector& CameraLocation, const float DeltaTime, const bool bSnap)
+{
+	FQuat Desired = GetAuthoredCameraWorldRotation();
+	if (AimMode == EGKitCameraAimMode::ControllerControlRotation || UsesNativePawnControlRotationCamera())
+	{
+		if (UsesNativePawnControlRotationCamera())
+		{
+			if (APlayerController* Controller = OwningController.Get())
+				Desired = Controller->GetControlRotation().Quaternion();
+		}
+		else if (UsesNativePawnControlRotationArm())
+		{
+			Desired = GetAuthoredCameraWorldRotation();
+		}
+		else if (APlayerController* Controller = OwningController.Get())
+			Desired = (Controller->GetControlRotation().Quaternion()
+				* AuthoredCameraRelativeTransform.GetRotation()).GetNormalized();
+	}
+	else if (AimMode == EGKitCameraAimMode::Controlled && bHasLogicalRotation)
+	{
+		if (UsesOperatorArmOrbit())
+			Desired = (SpringArm->GetComponentQuat() * AuthoredCameraRelativeTransform.GetRotation()).GetNormalized();
+		else Desired = ControlledCameraRotation.Quaternion();
+	}
+	else if (AimMode == EGKitCameraAimMode::LookAtFocus && Focus.IsValid() && Focus->HasValidTrackingSource())
+	{
+		const FVector Direction = Focus->GetResolvedWorldTransform().GetLocation() - CameraLocation;
+		if (!Direction.IsNearlyZero() && !Direction.ContainsNaN()) Desired = FRotationMatrix::MakeFromX(Direction.GetSafeNormal()).ToQuat();
+	}
+	const float EffectiveDamping = AimMode == EGKitCameraAimMode::LookAtFocus ? AimDampingSpeed : 0.0f;
+	if (bSnap || EffectiveDamping <= 0.0f || DeltaTime <= 0.0f)
+	{
+		AimRotation = Desired.Rotator();
+	}
+	else
+	{
+		const float Alpha = 1.0f - FMath::Exp(-EffectiveDamping * DeltaTime);
+		AimRotation = FQuat::Slerp(AimRotation.Quaternion(), Desired, FMath::Clamp(Alpha, 0.0f, 1.0f)).GetNormalized().Rotator();
+	}
+	return AimRotation.Quaternion();
 }
 
 void UGKitCameraOperatorComponent::Evaluate(const float DeltaTime, const bool bForceSnap)
 {
 	if (!ResolveReferences()) return;
-	if (!bForceSnap && !bSnapPending && LastEvaluatedFrame == GFrameCounter) return;
+	if (!bOwningControllerExplicit)
+	{
+		if (const APawn* Pawn = Cast<APawn>(GetOwner()))
+		{
+			APlayerController* CurrentController = Cast<APlayerController>(Pawn->GetController());
+			if (OwningController.Get() != CurrentController)
+			{
+				OwningController = CurrentController;
+				bSnapPending = true;
+			}
+		}
+	}
+	if (!bForceSnap && LastEvaluatedFrame == GFrameCounter) return;
 	LastEvaluatedFrame = GFrameCounter;
-	ApplyProfile(DeltaTime, bForceSnap || bSnapPending);
-	ApplyTrackingAndBoom(DeltaTime, bForceSnap || bSnapPending);
-	ApplyCamera(DeltaTime, bForceSnap || bSnapPending);
+	const bool bSnap = bForceSnap || bSnapPending;
+	if (Anchor.IsValid()) Anchor->EvaluateTracking(DeltaTime, bSnap);
+	if (Focus.IsValid()) Focus->EvaluateTracking(DeltaTime, bSnap);
+	if (UsesControllerRotation() && !OwningController.IsValid() && !bWarnedMissingController)
+	{
+		UE_LOG(LogGKitCameraOperator, Warning, TEXT("Camera Operator on %s uses Controller Control Rotation but has no owning local PlayerController; authored rotation is used until one is assigned."), *GetNameSafe(GetOwner()));
+		bWarnedMissingController = true;
+	}
+	if (UsesControllerRotation() && OwningController.IsValid()) bWarnedMissingController = false;
+	if (ConstraintsComposer.IsValid() && Focus.IsValid() && !Focus->HasValidTrackingSource())
+	{
+		if (!bWarnedComposerFocusWithoutSource)
+		{
+			UE_LOG(LogGKitCameraOperator, Warning,
+				TEXT("Constraints Composer on %s has an Aim Target without a valid tracking source; composition is inactive until the source is restored."),
+				*GetNameSafe(GetOwner()));
+			bWarnedComposerFocusWithoutSource = true;
+		}
+	}
+	else if (Focus.IsValid() && Focus->HasValidTrackingSource())
+	{
+		bWarnedComposerFocusWithoutSource = false;
+	}
+	if (SpringArm.IsValid())
+	{
+		if (AimMode == EGKitCameraAimMode::ControllerControlRotation
+			&& !UsesNativePawnControlRotationArm())
+		{
+			const FQuat CameraRelative = AuthoredCameraRelativeTransform.GetRotation();
+			const FQuat ControllerRotation = OwningController.IsValid()
+				? OwningController->GetControlRotation().Quaternion()
+				: (AuthoredCameraWorldRotation * CameraRelative.Inverse()).GetNormalized();
+			const FQuat DesiredArmWorld = ControllerRotation;
+			const FQuat ParentWorld = SpringArm->GetAttachParent() ? SpringArm->GetAttachParent()->GetComponentQuat() : FQuat::Identity;
+			SpringArm->SetRelativeRotation((ParentWorld.Inverse() * DesiredArmWorld).Rotator());
+		}
+		SpringArm->SetCollisionIgnoredActor(Anchor.IsValid() ? Anchor->TargetActor.Get() : nullptr);
+		const float ArmLength = DesiredArmLength >= 0.0f ? DesiredArmLength : SpringArm->TargetArmLength;
+		SpringArm->UpdateCameraArm(DeltaTime, bSnap, ArmLength);
+		if (Anchor.IsValid())
+		{
+			const float MinLength = FMath::Min(SpringArm->MinimumArmLength, SpringArm->MaximumArmLength);
+			const float MaxLength = FMath::Max(SpringArm->MinimumArmLength, SpringArm->MaximumArmLength);
+			const float ZoomAlpha = MaxLength > MinLength
+				? FMath::Clamp((SpringArm->TargetArmLength - MinLength) / (MaxLength - MinLength), 0.0f, 1.0f)
+				: 1.0f;
+			Anchor->SetNormalizedZoomAlpha(ZoomAlpha);
+		}
+		if (UsesOperatorArmOrbit())
+		{
+			LogicalViewRotation = (SpringArm->GetComponentQuat() * AuthoredCameraRelativeTransform.GetRotation()).Rotator();
+		}
+	}
+	const bool bCompose = ConstraintsComposer.IsValid() && Focus.IsValid() && Focus->HasValidTrackingSource()
+		&& !UsesNativePawnControlRotationCamera();
+	if (Camera.IsValid())
+	{
+		FQuat Rotation = ResolveBaseAim(Camera->GetComponentLocation(), DeltaTime, bSnap);
+		if (bCompose && Focus.IsValid())
+		{
+			FQuat Composed;
+			if (ConstraintsComposer->ComposeAim(Camera->GetComponentLocation(), Rotation,
+				Focus->GetResolvedWorldTransform().GetLocation(), Camera.Get(), DeltaTime, bSnap, Composed)) Rotation = Composed;
+		}
+		const bool bArmOwnsCameraOrientation = !bCompose && (UsesNativePawnControlRotationCamera()
+			|| (SpringArm.IsValid() && (UsesOperatorArmOrbit()
+				|| AimMode == EGKitCameraAimMode::ControllerControlRotation
+				|| (UsesNativePawnControlRotationArm() && AimMode == EGKitCameraAimMode::InheritAuthored))));
+		if (!bArmOwnsCameraOrientation)
+		{
+			// Clear a preceding Composer world correction by publishing the current base
+			// rotation without changing the authored relative transform.
+			Camera->SetWorldRotation(Rotation);
+		}
+		FinalCameraRotation = UsesNativePawnControlRotationCamera() && OwningController.IsValid()
+			? OwningController->GetControlRotation() : Camera->GetComponentRotation();
+	}
 	bSnapPending = false;
+	DrawDebugRig();
 }
 
-bool UGKitCameraOperatorComponent::SetTrackingSource(const EGKitCameraTrackingSlot Slot, AActor* TargetActor,
-	USceneComponent* TargetComponent, const FName Socket, const FVector Point, const bool bSnap)
+void UGKitCameraOperatorComponent::DrawDebugRig() const
 {
-	if (!ResolveReferences()) return false;
-	UGKitCameraTrackingComponent* Tracking = Slot == EGKitCameraTrackingSlot::CameraAnchor
-		? CameraAnchor.Get() : AimTarget.Get();
-	if (IsValid(TargetComponent)) Tracking->SetTargetComponent(TargetComponent, Socket, bSnap);
-	else if (IsValid(TargetActor)) Tracking->SetTargetActor(TargetActor, bSnap);
-	else if (!Point.ContainsNaN()) Tracking->SetWorldPoint(Point, bSnap);
-	else return false;
-	if (Slot == EGKitCameraTrackingSlot::CameraAnchor && SpringArm.IsValid())
-		SpringArm->SetCollisionIgnoredActor(TargetActor ? TargetActor : (TargetComponent ? TargetComponent->GetOwner() : nullptr));
-	bSnapPending |= bSnap;
-	return true;
-}
+	if (bDirectorDebugSuppressed || !GetWorld()) return;
+	if (bDrawAnchorDebug && Anchor.IsValid()) Anchor->DrawDebugTracking();
+	if (bDrawAimDebug && Focus.IsValid()) Focus->DrawDebugTracking();
+	if (bDrawSpringArmDebug && SpringArm.IsValid()) SpringArm->DrawDebugArm();
+	if ((!bDrawDebug && !bDrawAimDebug && !bDrawControllerDebug) || !Camera.IsValid()) return;
 
-void UGKitCameraOperatorComponent::SetFollowTarget(AActor* NewTarget, AActor* PreviousTarget, const bool bSnap)
-{
-	if (!ResolveReferences()) return;
-	const FVector FallbackPoint = IsValid(NewTarget) ? NewTarget->GetActorLocation()
-		: (IsValid(GetOwner()) ? GetOwner()->GetActorLocation() : FVector::ZeroVector);
-	if (IsValid(NewTarget)) CameraAnchor->SetTargetActor(NewTarget, bSnap);
-	else CameraAnchor->SetWorldPoint(FallbackPoint, bSnap);
-	if (AimTarget->TargetActor == PreviousTarget || !IsValid(AimTarget->TargetActor))
+	const FVector CameraLocation = Camera->GetComponentLocation();
+	const FVector CameraForward = Camera->GetForwardVector();
+	if (bDrawDebug)
 	{
-		if (IsValid(NewTarget)) AimTarget->SetTargetActor(NewTarget, bSnap);
-		else AimTarget->SetWorldPoint(FallbackPoint, bSnap);
+		DrawDebugPoint(GetWorld(), CameraLocation, 10.0f, FColor::White, false, 0.0f);
+		DrawDebugDirectionalArrow(GetWorld(), CameraLocation, CameraLocation + CameraForward * 70.0f,
+			9.0f, FColor::White, false, 0.0f, 0, 1.25f);
 	}
-	if (bSnap) SnapEvaluation();
-}
-
-void UGKitCameraOperatorComponent::AddLookInput(const FVector2D DeltaDegrees)
-{
-	if (!ResolveReferences() || DeltaDegrees.ContainsNaN() || !CurrentSettings.bControlEnabled
-		|| CurrentSettings.InputRouting == EGKitCameraInputRouting::None) return;
-	if (CurrentSettings.InputRouting == EGKitCameraInputRouting::SpringArm)
+	if (bDrawAimDebug && Focus.IsValid() && Focus->HasValidTrackingSource())
 	{
-		CurrentOrbitRotation.Yaw = FRotator::NormalizeAxis(CurrentOrbitRotation.Yaw + DeltaDegrees.X);
-		CurrentOrbitRotation.Pitch = FMath::Clamp(CurrentOrbitRotation.Pitch + DeltaDegrees.Y,
-			FMath::Min(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch),
-			FMath::Max(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch));
-		if (FMath::Abs(CurrentSettings.MaximumYaw - CurrentSettings.MinimumYaw) < 359.0f)
-			CurrentOrbitRotation.Yaw = FMath::Clamp(CurrentOrbitRotation.Yaw,
-				FMath::Min(CurrentSettings.MinimumYaw, CurrentSettings.MaximumYaw),
-				FMath::Max(CurrentSettings.MinimumYaw, CurrentSettings.MaximumYaw));
+		const FVector AimTargetLocation = Focus->GetResolvedWorldTransform().GetLocation();
+		const FVector AimDelta = AimTargetLocation - CameraLocation;
+		const FVector AimDirection = AimDelta.GetSafeNormal();
+		const float AimDistance = AimDelta.Size();
+		const float DisplayLength = FMath::Min(AimDistance, 400.0f);
+		const FVector AimEnd = CameraLocation + AimDirection * DisplayLength;
+		DrawDebugDirectionalArrow(GetWorld(), CameraLocation, AimEnd, 8.0f,
+			FColor(255, 0, 255), false, 0.0f, 0, 1.25f);
+		if (AimDistance > 400.0f)
+			DrawDebugString(GetWorld(), AimEnd, FString::Printf(TEXT("Aim Target %.0f cm"), AimDistance),
+				nullptr, FColor(255, 0, 255), 0.0f, true);
 	}
-	else
+	if (bDrawControllerDebug && OwningController.IsValid())
 	{
-		CurrentControlledCameraRotation.Yaw = FRotator::NormalizeAxis(CurrentControlledCameraRotation.Yaw + DeltaDegrees.X);
-		CurrentControlledCameraRotation.Pitch = FMath::Clamp(CurrentControlledCameraRotation.Pitch + DeltaDegrees.Y,
-			FMath::Min(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch),
-			FMath::Max(CurrentSettings.MinimumPitch, CurrentSettings.MaximumPitch));
+		const FVector ControlDirection = OwningController->GetControlRotation().Vector();
+		DrawDebugDirectionalArrow(GetWorld(), CameraLocation, CameraLocation + ControlDirection * 70.0f,
+			8.0f, FColor::Cyan, false, 0.0f, 0, 1.25f);
 	}
-	bSnapPending = false;
 }
 
-void UGKitCameraOperatorComponent::AddZoomInput(const float Axis)
+void UGKitCameraOperatorComponent::SetCollisionIgnoredActor(AActor* Actor)
 {
-	if (!FMath::IsFinite(Axis) || FMath::IsNearlyZero(Axis)) return;
-	ZoomOffset = FMath::Clamp(ZoomOffset - Axis * ZoomUnitsPerInput, -1500.0f, 1500.0f);
+	if (SpringArm.IsValid()) SpringArm->SetCollisionIgnoredActor(Actor);
 }
 
-void UGKitCameraOperatorComponent::SnapEvaluation()
+void UGKitCameraOperatorComponent::ResetTransientState()
 {
-	bSnapPending = true;
 	LastEvaluatedFrame = MAX_uint64;
-	if (CameraAnchor.IsValid()) CameraAnchor->SnapToTarget();
-	if (AimTarget.IsValid()) AimTarget->SnapToTarget();
+	bSnapPending = true;
+	DesiredArmLength = SpringArm.IsValid() ? SpringArm->TargetArmLength : -1.0f;
+	if (Anchor.IsValid()) Anchor->SnapToTarget();
+	if (Focus.IsValid()) Focus->SnapToTarget();
+	if (ConstraintsComposer.IsValid()) ConstraintsComposer->ResetComposition();
 }
-
-EGKitCameraControlPolicy UGKitCameraOperatorComponent::GetPawnRotationIntent() const
-{
-	const FGKitCameraPawnRotationPolicy& Policy = CurrentSettings.PawnRotationPolicy;
-	if (Policy.bUseControllerRotationYaw || Policy.bUseControllerDesiredRotation)
-		return EGKitCameraControlPolicy::CameraFacing;
-	return Policy.bOrientRotationToMovement
-		? EGKitCameraControlPolicy::MovementOriented
-		: EGKitCameraControlPolicy::FreeLook;
-}
-
-UGKitTargetCameraSpringArmComponent* UGKitCameraOperatorComponent::GetCameraBoom() const
-{
-	return Cast<UGKitTargetCameraSpringArmComponent>(SpringArm.Get());
-}
-
-FGKitCameraPawnRotationPolicy UGKitCameraOperatorComponent::GetPawnRotationPolicy() const
-{
-	return CurrentSettings.PawnRotationPolicy;
-}
-
-bool UGKitCameraOperatorComponent::IsControlPolicyEnabled() const
-{
-	return CurrentSettings.bControlEnabled;
-}
-
-EGKitCameraControlPolicy UGKitCameraOperatorComponent::GetRequestedPawnRotationIntent() const
-{
-	const FGKitCameraPawnRotationPolicy Policy = GetRequestedPawnRotationPolicy();
-	if (Policy.bUseControllerRotationYaw || Policy.bUseControllerDesiredRotation)
-	{
-		return EGKitCameraControlPolicy::CameraFacing;
-	}
-	return Policy.bOrientRotationToMovement
-		? EGKitCameraControlPolicy::MovementOriented
-		: EGKitCameraControlPolicy::FreeLook;
-}
-
-FGKitCameraPawnRotationPolicy UGKitCameraOperatorComponent::GetRequestedPawnRotationPolicy() const
-{
-	return bProfileInitialized ? TargetSettings.PawnRotationPolicy : CurrentSettings.PawnRotationPolicy;
-}
-
-float UGKitCameraOperatorComponent::GetRequestedPawnRotationInterpolationSpeed() const
-{
-	return bProfileInitialized ? TargetSettings.PawnRotationInterpolationSpeed : CurrentSettings.PawnRotationInterpolationSpeed;
-}
-
-bool UGKitCameraOperatorComponent::IsRequestedControlPolicyEnabled() const
-{
-	return bProfileInitialized ? TargetSettings.bControlEnabled : CurrentSettings.bControlEnabled;
-}
-
-EGKitCameraControlRotationSyncPolicy UGKitCameraOperatorComponent::GetControlRotationSyncPolicy() const
-{
-	if (!bProfileInitialized) return DefaultControlRotationSyncPolicy;
-	// Ownership is discrete: the newly requested mode takes control immediately, while its camera settings blend.
-	return TargetSettings.bControlEnabled
-		? TargetSettings.ControlRotationSyncPolicy
-		: EGKitCameraControlRotationSyncPolicy::Preserve;
-}
-
-FRotator UGKitCameraOperatorComponent::GetViewRotation() const
-{
-	if (CurrentSettings.AimMode == EGKitCameraAimMode::LookAt
-		&& CurrentSettings.bAimingEnabled && CurrentSettings.bUseAimTarget && Camera.IsValid())
-	{
-		return Camera->GetComponentRotation();
-	}
-	if (CurrentSettings.InputRouting == EGKitCameraInputRouting::Camera
-		|| CurrentSettings.AimMode == EGKitCameraAimMode::Controlled) return CurrentControlledCameraRotation;
-	if (CurrentSettings.ArmRotationMode == EGKitArmRotationMode::Override)
-		return (CurrentOrbitRotation.Quaternion() * AuthoredCameraRelativeTransform.GetRotation()
-			* CurrentSettings.CameraRotationOffset.Quaternion()).Rotator().GetNormalized();
-	return Camera.IsValid() ? Camera->GetComponentRotation() : CurrentOrbitRotation;
-}
-

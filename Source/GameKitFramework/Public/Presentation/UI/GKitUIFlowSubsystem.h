@@ -93,6 +93,9 @@ public:
 	void SetPresentationInputSuppressed(bool bSuppressed);
 	/** Owner-scoped suppression used by temporary camera focus/cinematics. */
 	void SetTemporaryInputSuppressed(FGuid PolicyOwner, bool bSuppressed);
+	/** UIFlow owns temporary presentation suppression, independently for each caller. */
+	void SetTemporaryPresentationPolicy(FGuid PolicyOwner, bool bSuppressInput, bool bHideHUD);
+	void ClearTemporaryPresentationPolicy(FGuid PolicyOwner);
 
 	UPROPERTY(BlueprintAssignable, Category="GKit|UI|Flow|Policy")
 	FGKitWorldInteractionBlockingChangedSignature OnWorldInteractionBlockingChanged;
@@ -123,6 +126,9 @@ private:
 	bool bApplicationInputAvailable = false;
 	bool bPresentationInputSuppressed = false;
 	TSet<FGuid> TemporaryInputSuppressionOwners;
+	TSet<FGuid> TemporaryHUDSuppressionOwners;
+	TWeakObjectPtr<UGKitUIRootWidget> SuppressedHUDRoot;
+	bool bHUDVisibleBeforeSuppression = true;
 	bool bScreenRegistryLoadAttempted = false;
 
 	UCommonActivatableWidget* PushToStack(

@@ -4,11 +4,20 @@
 #include "Application/Configuration/GKitApplicationConfigLibrary.h"
 #include "Application/Configuration/GKitProjectSettings.h"
 #include "Input/GKitInputProfile.h"
+#include "Input/GKitInputUserSettings.h"
+#include "Input/GKitInputReceiver.h"
+#include "Camera/GKitCameraLookReceiver.h"
+#include "Camera/GKitCameraOperatorComponent.h"
+#include "Camera/GKitCameraDirector.h"
+#include "CommonInputSubsystem.h"
 #include "Engine/GameInstance.h"
 #include "Engine/LocalPlayer.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/InputSettings.h"
+#include "Camera/PlayerCameraManager.h"
 #include "InputAction.h"
 #include "InputMappingContext.h"
 #include "Presentation/UI/GKitUIRootHostComponent.h"
@@ -21,6 +30,7 @@ UGKitInputRouterComponent::UGKitInputRouterComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
 	PrimaryComponentTick.TickInterval = 0.25f;
+	DefaultLookReceiver.Kind = EGKitInputReceiverKind::Controller;
 }
 
 void UGKitInputRouterComponent::BeginPlay()
@@ -83,6 +93,14 @@ void UGKitInputRouterComponent::EndPlay(const EEndPlayReason::Type EndPlayReason
 	RemoveManagedMappingContexts();
 	RemoveLoadingConfirmBinding();
 	RemoveGameplayBackBinding();
+	RemoveCameraActionBindings();
+	for (const TWeakObjectPtr<AActor>& OwnerActor : InputRouteOwnerActors)
+		if (AActor* Actor = OwnerActor.Get()) Actor->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleInputRouteOwnerEndPlay);
+	InputRouteOwnerActors.Reset();
+	InputRouteOverrides.Reset();
+	InputPolicyOwners.Reset();
+	CinematicInputOwners.Reset();
+	UpdateOwnedMoveInputBlock(nullptr, false);
 	RestoreControllerInputState();
 	ApplicationSubsystem.Reset();
 	UIFlowSubsystem.Reset();
@@ -184,6 +202,7 @@ UGKitInputProfile* UGKitInputRouterComponent::ResolveInputProfile()
 		const FSoftObjectPath ProfilePath = ProfileReference.ToSoftObjectPath();
 		if (ResolvedProfilePath != ProfilePath)
 		{
+			ReportedConfigurationWarnings.Reset();
 			ResolvedProfilePath = ProfilePath;
 			ActiveInputProfile = ProfileReference.LoadSynchronous();
 			if (!IsValid(ActiveInputProfile))
@@ -213,6 +232,7 @@ UGKitInputProfile* UGKitInputRouterComponent::ResolveInputProfile()
 
 	ActiveInputProfile = nullptr;
 	ResolvedProfilePath.Reset();
+	ReportedConfigurationWarnings.Reset();
 	UE_LOG(LogGKitInputRouter, Error, TEXT("No usable Input Profile is assigned to the Application Config or GKit Project Settings fallback."));
 	return nullptr;
 }
@@ -229,6 +249,7 @@ void UGKitInputRouterComponent::RefreshInputRouting()
 		RemoveManagedMappingContexts();
 		RemoveLoadingConfirmBinding();
 		RemoveGameplayBackBinding();
+		RemoveCameraActionBindings();
 		SetAvailability(false, false);
 		bCameraInputAvailable = false;
 		return;
@@ -249,10 +270,498 @@ void UGKitInputRouterComponent::RefreshInputRouting()
 	}
 
 	ResolveInputProfile();
+	RefreshCameraActionBindings(bInspectInputEnabled && Phase == EGKitApplicationPhase::Gameplay);
 	RefreshLoadingConfirmBinding(Phase);
 	RefreshGameplayBackBinding(Phase);
 	ReconcileMappingContexts(Phase, Policy, bHasActiveFlowEntry);
 	ApplyCursorVisibility(Phase, Policy, bHasActiveFlowEntry);
+}
+
+void UGKitInputRouterComponent::RefreshCameraActionBindings(const bool bInspectRoute)
+{
+	APlayerController* PlayerController = GetLocalPlayerController();
+	UEnhancedInputComponent* EnhancedInput = PlayerController
+		? Cast<UEnhancedInputComponent>(PlayerController->InputComponent)
+		: nullptr;
+	UInputAction* DesiredLook = nullptr;
+	UInputAction* DesiredZoom = nullptr;
+	if (ActiveInputProfile)
+	{
+		if (bInspectRoute)
+		{
+			DesiredLook = ActiveInputProfile->InspectRotateAction.LoadSynchronous();
+			if (!DesiredLook)
+			{
+				const TCHAR* Message = ActiveInputProfile->InspectRotateAction.IsNull()
+					? TEXT("Input Profile has no Inspect Rotate Action; the Router keeps its regular Look Action bound. Map that action in the existing Inspect Mapping Context if Inspect must rotate the camera.")
+					: TEXT("Input Profile Inspect Rotate Action could not be loaded; the Router falls back to its regular Look Action.");
+				WarnConfigurationOnce(TEXT("inspect-look-action"), Message);
+				DesiredLook = ActiveInputProfile->LookAction.LoadSynchronous();
+			}
+			DesiredZoom = ActiveInputProfile->InspectZoomAction.LoadSynchronous();
+			if (!DesiredZoom)
+			{
+				const TCHAR* Message = ActiveInputProfile->InspectZoomAction.IsNull()
+					? TEXT("Input Profile has no Inspect Zoom Action; the Router keeps its regular Camera Zoom Action bound. Map that action in the existing Inspect Mapping Context if Inspect must zoom the camera.")
+					: TEXT("Input Profile Inspect Zoom Action could not be loaded; the Router falls back to its regular Camera Zoom Action.");
+				WarnConfigurationOnce(TEXT("inspect-zoom-action"), Message);
+				DesiredZoom = ActiveInputProfile->CameraZoomAction.LoadSynchronous();
+			}
+		}
+		else
+		{
+			DesiredLook = ActiveInputProfile->LookAction.LoadSynchronous();
+			DesiredZoom = ActiveInputProfile->CameraZoomAction.LoadSynchronous();
+		}
+	}
+	UInputAction* DesiredSkip = ActiveInputProfile ? ActiveInputProfile->CinematicSkipAction.LoadSynchronous() : nullptr;
+	if (CameraInputComponent.Get() == EnhancedInput
+		&& CameraLookAction.Get() == DesiredLook
+		&& CameraZoomAction.Get() == DesiredZoom
+		&& CameraSkipAction.Get() == DesiredSkip)
+	{
+		return;
+	}
+	RemoveCameraActionBindings();
+	if (!EnhancedInput) return;
+	CameraInputComponent = EnhancedInput;
+	CameraLookAction = DesiredLook;
+	CameraZoomAction = DesiredZoom;
+	CameraSkipAction = DesiredSkip;
+	if (DesiredLook)
+	{
+		CameraLookBindingHandle = EnhancedInput->BindAction(DesiredLook, ETriggerEvent::Triggered,
+			this, &ThisClass::HandleCameraLookAction).GetHandle();
+		bHasCameraLookBinding = true;
+	}
+	if (DesiredZoom)
+	{
+		CameraZoomBindingHandle = EnhancedInput->BindAction(DesiredZoom, ETriggerEvent::Triggered,
+			this, &ThisClass::HandleCameraZoomAction).GetHandle();
+		bHasCameraZoomBinding = true;
+	}
+	if (DesiredSkip)
+	{
+		CameraSkipBindingHandle = EnhancedInput->BindAction(DesiredSkip, ETriggerEvent::Started,
+			this, &ThisClass::HandleCinematicSkipAction).GetHandle();
+		bHasCameraSkipBinding = true;
+	}
+}
+
+void UGKitInputRouterComponent::RemoveCameraActionBindings()
+{
+	if (UEnhancedInputComponent* Input = CameraInputComponent.Get())
+	{
+		if (bHasCameraLookBinding) Input->RemoveBindingByHandle(CameraLookBindingHandle);
+		if (bHasCameraZoomBinding) Input->RemoveBindingByHandle(CameraZoomBindingHandle);
+		if (bHasCameraSkipBinding) Input->RemoveBindingByHandle(CameraSkipBindingHandle);
+	}
+	CameraInputComponent.Reset();
+	CameraLookAction.Reset();
+	CameraZoomAction.Reset();
+	CameraSkipAction.Reset();
+	CameraLookBindingHandle = 0;
+	CameraZoomBindingHandle = 0;
+	CameraSkipBindingHandle = 0;
+	bHasCameraLookBinding = false;
+	bHasCameraZoomBinding = false;
+	bHasCameraSkipBinding = false;
+}
+
+void UGKitInputRouterComponent::HandleCameraLookAction(const FInputActionValue& Value)
+{
+	if (!bCameraInputAvailable || Value.GetValueType() != EInputActionValueType::Axis2D || !ActiveInputProfile) return;
+	APlayerController* PlayerController = GetLocalPlayerController();
+	if (!IsValid(PlayerController)) return;
+	bool bMouse = true;
+	UEnhancedInputLocalPlayerSubsystem* EnhancedInput = CachedInputSubsystem.Get();
+	if (ULocalPlayer* Player = PlayerController->GetLocalPlayer())
+	{
+		if (const UCommonInputSubsystem* CommonInput = Player->GetSubsystem<UCommonInputSubsystem>())
+			bMouse = CommonInput->GetCurrentInputType() == ECommonInputType::MouseAndKeyboard;
+	}
+	const UGKitInputUserSettings* Settings = EnhancedInput
+		? Cast<UGKitInputUserSettings>(EnhancedInput->GetUserSettings()) : nullptr;
+	const float Sensitivity = Settings && Settings->bHasLookSensitivityOverride
+		? (bMouse ? Settings->MouseLookSensitivity : Settings->GamepadLookSensitivity)
+		: (bMouse ? ActiveInputProfile->MouseLookSensitivity : ActiveInputProfile->GamepadLookSensitivity);
+	FVector2D Delta = Value.Get<FVector2D>() * Sensitivity;
+	if (bMouse)
+	{
+		const bool bInvertX = Settings && Settings->bHasLookInversionOverride
+			? Settings->bInvertMouseLookX : ActiveInputProfile->bInvertMouseLookX;
+		const bool bInvertY = Settings && Settings->bHasLookInversionOverride
+			? Settings->bInvertMouseLookY : ActiveInputProfile->bInvertMouseLookY;
+		if (bInvertX) Delta.X *= -1.0f;
+		Delta.Y *= bInvertY ? 1.0f : -1.0f;
+	}
+	else
+	{
+		const bool bInvertX = Settings && Settings->bHasLookInversionOverride
+			? Settings->bInvertGamepadLookX : ActiveInputProfile->bInvertGamepadLookX;
+		const bool bInvertY = Settings && Settings->bHasLookInversionOverride
+			? Settings->bInvertGamepadLookY : ActiveInputProfile->bInvertGamepadLookY;
+		Delta *= GetWorld() ? FMath::Max(0.0f, GetWorld()->GetDeltaSeconds()) : 0.0f;
+		if (bInvertX) Delta.X *= -1.0f;
+		if (bInvertY) Delta.Y *= -1.0f;
+	}
+	DispatchLook(Delta);
+}
+
+void UGKitInputRouterComponent::HandleCameraZoomAction(const FInputActionValue& Value)
+{
+	if (bCameraInputAvailable && Value.GetValueType() == EInputActionValueType::Axis1D)
+	{
+		const float Axis = Value.Get<float>();
+		DispatchZoom(Axis);
+	}
+}
+
+void UGKitInputRouterComponent::HandleCinematicSkipAction(const FInputActionValue&)
+{
+	if (!CinematicInputOwners.IsEmpty())
+	{
+		OnCinematicSkipInputRequested.Broadcast();
+	}
+}
+
+bool UGKitInputRouterComponent::MakeRuntimeRouteTarget(
+	const FGKitInputReceiverTarget& Source, FRuntimeInputRouteTarget& OutTarget)
+{
+	OutTarget = FRuntimeInputRouteTarget();
+	OutTarget.Kind = Source.Kind;
+	if (Source.Kind == EGKitInputReceiverKind::ExplicitReceiver)
+	{
+		if (!IsValid(Source.ExplicitReceiver)) return false;
+		OutTarget.ExplicitReceiver = Source.ExplicitReceiver;
+		OutTarget.bExplicitReceiverWasSet = true;
+	}
+	return true;
+}
+
+UGKitInputRouterComponent::FRuntimeInputRouteTarget UGKitInputRouterComponent::GetEffectiveLookRoute() const
+{
+	for (int32 Index = InputRouteOverrides.Num() - 1; Index >= 0; --Index)
+	{
+		const FInputRouteOverride& Override = InputRouteOverrides[Index];
+		if (Override.bHasLook && Override.ScopeOwner.IsValid()) return Override.Look;
+	}
+	FRuntimeInputRouteTarget Result;
+	MakeRuntimeRouteTarget(DefaultLookReceiver, Result);
+	return Result;
+}
+
+UGKitInputRouterComponent::FRuntimeInputRouteTarget UGKitInputRouterComponent::GetEffectiveZoomRoute() const
+{
+	for (int32 Index = InputRouteOverrides.Num() - 1; Index >= 0; --Index)
+	{
+		const FInputRouteOverride& Override = InputRouteOverrides[Index];
+		if (Override.bHasZoom && Override.ScopeOwner.IsValid()) return Override.Zoom;
+	}
+	FRuntimeInputRouteTarget Result;
+	MakeRuntimeRouteTarget(DefaultZoomReceiver, Result);
+	return Result;
+}
+
+UObject* UGKitInputRouterComponent::GetEffectiveLookReceiver() const
+{
+	const FRuntimeInputRouteTarget Target = GetEffectiveLookRoute();
+	APlayerController* Controller = GetLocalPlayerController();
+	switch (Target.Kind)
+	{
+	case EGKitInputReceiverKind::Controller: return Controller;
+	case EGKitInputReceiverKind::CurrentPawn: return IsValid(Controller) ? Controller->GetPawn() : nullptr;
+	case EGKitInputReceiverKind::ExplicitReceiver: return Target.ExplicitReceiver.Get();
+	case EGKitInputReceiverKind::ActiveGKitRig: return ResolveActiveGKitRig(TEXT("Look"));
+	default: return nullptr;
+	}
+}
+
+UObject* UGKitInputRouterComponent::GetEffectiveZoomReceiver() const
+{
+	const FRuntimeInputRouteTarget Target = GetEffectiveZoomRoute();
+	APlayerController* Controller = GetLocalPlayerController();
+	switch (Target.Kind)
+	{
+	case EGKitInputReceiverKind::Controller: return Controller;
+	case EGKitInputReceiverKind::CurrentPawn: return IsValid(Controller) ? Controller->GetPawn() : nullptr;
+	case EGKitInputReceiverKind::ExplicitReceiver: return Target.ExplicitReceiver.Get();
+	case EGKitInputReceiverKind::ActiveGKitRig: return ResolveActiveGKitRig(TEXT("Zoom"));
+	default: return nullptr;
+	}
+}
+
+UGKitCameraOperatorComponent* UGKitInputRouterComponent::ResolveActiveGKitRig(const FName Channel) const
+{
+	APlayerController* Controller = GetLocalPlayerController();
+	if (!IsValid(Controller))
+	{
+		const FString Signature = FString::Printf(TEXT("active-rig-%s-no-controller"), *Channel.ToString());
+		WarnRouteOnce(Signature, TEXT("Input Router Active GKit Rig route has no local PlayerController; the event is blocked without fallback."));
+		return nullptr;
+	}
+
+	AGKitCameraDirector* Director = Cast<AGKitCameraDirector>(Controller->PlayerCameraManager);
+	if (!IsValid(Director))
+	{
+		const FString Signature = FString::Printf(TEXT("active-rig-%s-no-director"), *Channel.ToString());
+		WarnRouteOnce(Signature, TEXT("Input Router Active GKit Rig route requires the local PlayerController's GKit Camera Director; the event is blocked without fallback."));
+		return nullptr;
+	}
+
+	UGKitCameraOperatorComponent* Operator = Director->GetActiveOperator();
+	if (!IsValid(Operator))
+	{
+		const FString Signature = FString::Printf(TEXT("active-rig-%s-no-operator"), *Channel.ToString());
+		WarnRouteOnce(Signature, TEXT("Input Router Active GKit Rig route has no visible active GKit Camera Operator (simple camera, no active rig, or external ViewTarget takeover); the event is blocked without fallback."));
+		return nullptr;
+	}
+	return Operator;
+}
+
+bool UGKitInputRouterComponent::SetDefaultLookReceiver(const FGKitInputReceiverTarget& Target)
+{
+	FRuntimeInputRouteTarget RuntimeTarget;
+	if (!MakeRuntimeRouteTarget(Target, RuntimeTarget)) return false;
+	if (Target.Kind == EGKitInputReceiverKind::ExplicitReceiver
+		&& !Target.ExplicitReceiver->GetClass()->ImplementsInterface(UGKitInputReceiver::StaticClass())
+		&& !Target.ExplicitReceiver->GetClass()->ImplementsInterface(UGKitCameraLookReceiver::StaticClass())) return false;
+	DefaultLookReceiver = Target;
+	return true;
+}
+
+bool UGKitInputRouterComponent::SetDefaultZoomReceiver(const FGKitInputReceiverTarget& Target)
+{
+	FRuntimeInputRouteTarget RuntimeTarget;
+	if (!MakeRuntimeRouteTarget(Target, RuntimeTarget)) return false;
+	if (Target.Kind == EGKitInputReceiverKind::ExplicitReceiver
+		&& !Target.ExplicitReceiver->GetClass()->ImplementsInterface(UGKitInputReceiver::StaticClass())) return false;
+	DefaultZoomReceiver = Target;
+	return true;
+}
+
+FGuid UGKitInputRouterComponent::PushLookReceiver(UObject* ScopeOwner, const FGKitInputReceiverTarget& Target)
+{
+	return PushRouteOverride(ScopeOwner, &Target, nullptr);
+}
+
+FGuid UGKitInputRouterComponent::PushZoomReceiver(UObject* ScopeOwner, const FGKitInputReceiverTarget& Target)
+{
+	return PushRouteOverride(ScopeOwner, nullptr, &Target);
+}
+
+FGuid UGKitInputRouterComponent::PushCameraControl(UObject* ScopeOwner, UGKitCameraOperatorComponent* Operator)
+{
+	if (!IsValid(Operator)) return FGuid();
+	FGKitInputReceiverTarget Target;
+	Target.Kind = EGKitInputReceiverKind::ExplicitReceiver;
+	Target.ExplicitReceiver = Operator;
+	return PushRouteOverride(ScopeOwner, &Target, &Target);
+}
+
+FGuid UGKitInputRouterComponent::PushRouteOverride(UObject* ScopeOwner,
+	const FGKitInputReceiverTarget* LookTarget, const FGKitInputReceiverTarget* ZoomTarget)
+{
+	if (!IsValid(ScopeOwner) || (!LookTarget && !ZoomTarget)) return FGuid();
+	FInputRouteOverride Override;
+	Override.Handle = FGuid::NewGuid();
+	Override.ScopeOwner = ScopeOwner;
+	Override.bHasLook = LookTarget != nullptr;
+	Override.bHasZoom = ZoomTarget != nullptr;
+	if (LookTarget && (!MakeRuntimeRouteTarget(*LookTarget, Override.Look)
+		|| (LookTarget->Kind == EGKitInputReceiverKind::ExplicitReceiver
+			&& !LookTarget->ExplicitReceiver->GetClass()->ImplementsInterface(UGKitInputReceiver::StaticClass())
+			&& !LookTarget->ExplicitReceiver->GetClass()->ImplementsInterface(UGKitCameraLookReceiver::StaticClass())))) return FGuid();
+	if (ZoomTarget && (!MakeRuntimeRouteTarget(*ZoomTarget, Override.Zoom)
+		|| (ZoomTarget->Kind == EGKitInputReceiverKind::ExplicitReceiver
+			&& !ZoomTarget->ExplicitReceiver->GetClass()->ImplementsInterface(UGKitInputReceiver::StaticClass())))) return FGuid();
+	if (AActor* OwnerActor = Cast<AActor>(ScopeOwner)) Override.ScopeOwnerActor = OwnerActor;
+	else if (const UActorComponent* OwnerComponent = Cast<UActorComponent>(ScopeOwner)) Override.ScopeOwnerActor = OwnerComponent->GetOwner();
+	const FGuid Handle = Override.Handle;
+	InputRouteOverrides.Add(MoveTemp(Override));
+	RefreshRouteOwnerBindings();
+	return Handle;
+}
+
+bool UGKitInputRouterComponent::ReleaseInputRoute(const FGuid RouteHandle)
+{
+	if (!RouteHandle.IsValid()) return false;
+	const int32 Removed = InputRouteOverrides.RemoveAll([RouteHandle](const FInputRouteOverride& Entry)
+	{
+		return Entry.Handle == RouteHandle;
+	});
+	if (Removed > 0) RefreshRouteOwnerBindings();
+	return Removed > 0;
+}
+
+void UGKitInputRouterComponent::CompactInputRouteOverrides()
+{
+	const int32 Removed = InputRouteOverrides.RemoveAll([](const FInputRouteOverride& Entry)
+	{
+		return !Entry.ScopeOwner.IsValid();
+	});
+	if (Removed > 0) RefreshRouteOwnerBindings();
+}
+
+void UGKitInputRouterComponent::RefreshRouteOwnerBindings()
+{
+	TSet<TWeakObjectPtr<AActor>> DesiredOwners;
+	for (const FInputRouteOverride& Entry : InputRouteOverrides)
+		if (Entry.ScopeOwner.IsValid() && Entry.ScopeOwnerActor.IsValid()) DesiredOwners.Add(Entry.ScopeOwnerActor);
+	for (auto It = InputRouteOwnerActors.CreateIterator(); It; ++It)
+	{
+		if (!DesiredOwners.Contains(*It))
+		{
+			if (AActor* Actor = It->Get()) Actor->OnEndPlay.RemoveDynamic(this, &ThisClass::HandleInputRouteOwnerEndPlay);
+			It.RemoveCurrent();
+		}
+	}
+	for (const TWeakObjectPtr<AActor>& OwnerActor : DesiredOwners)
+	{
+		if (!InputRouteOwnerActors.Contains(OwnerActor))
+		{
+			if (AActor* Actor = OwnerActor.Get()) Actor->OnEndPlay.AddUniqueDynamic(this, &ThisClass::HandleInputRouteOwnerEndPlay);
+			InputRouteOwnerActors.Add(OwnerActor);
+		}
+	}
+}
+
+void UGKitInputRouterComponent::HandleInputRouteOwnerEndPlay(AActor* Actor, EEndPlayReason::Type)
+{
+	InputRouteOverrides.RemoveAll([Actor](const FInputRouteOverride& Entry)
+	{
+		return Entry.ScopeOwnerActor.Get() == Actor || Entry.ScopeOwner.Get() == Actor;
+	});
+	RefreshRouteOwnerBindings();
+}
+
+void UGKitInputRouterComponent::WarnRouteOnce(const FString& Signature, const TCHAR* Message) const
+{
+	if (ReportedRouteWarnings.Contains(Signature)) return;
+	ReportedRouteWarnings.Add(Signature);
+	UE_LOG(LogGKitInputRouter, Warning, TEXT("%s"), Message);
+}
+
+void UGKitInputRouterComponent::ApplyControllerLook(APlayerController* PlayerController, FVector2D DeltaDegrees) const
+{
+	if (!IsValid(PlayerController)) return;
+	float LegacyYawScale = 1.0f;
+	float LegacyPitchScale = 1.0f;
+	if (GetDefault<UInputSettings>()->bEnableLegacyInputScales)
+	{
+		PRAGMA_DISABLE_DEPRECATION_WARNINGS
+		LegacyYawScale = PlayerController->GetDeprecatedInputYawScale();
+		LegacyPitchScale = PlayerController->GetDeprecatedInputPitchScale();
+		PRAGMA_ENABLE_DEPRECATION_WARNINGS
+	}
+	const auto RemoveLegacyScale = [](const float Value, const float Scale)
+	{
+		return FMath::IsFinite(Value) && FMath::IsFinite(Scale) && !FMath::IsNearlyZero(Scale)
+			? Value / Scale : 0.0f;
+	};
+	PlayerController->AddYawInput(RemoveLegacyScale(DeltaDegrees.X, LegacyYawScale));
+	PlayerController->AddPitchInput(RemoveLegacyScale(DeltaDegrees.Y, LegacyPitchScale));
+}
+
+void UGKitInputRouterComponent::DispatchLook(const FVector2D DeltaDegrees)
+{
+	CompactInputRouteOverrides();
+	const FRuntimeInputRouteTarget Target = GetEffectiveLookRoute();
+	APlayerController* Controller = GetLocalPlayerController();
+	UObject* Receiver = nullptr;
+	switch (Target.Kind)
+	{
+	case EGKitInputReceiverKind::Controller:
+		ApplyControllerLook(Controller, DeltaDegrees);
+		return;
+	case EGKitInputReceiverKind::CurrentPawn:
+		Receiver = IsValid(Controller) ? Controller->GetPawn() : nullptr;
+		break;
+	case EGKitInputReceiverKind::ExplicitReceiver:
+		Receiver = Target.ExplicitReceiver.Get();
+		if (!IsValid(Receiver))
+		{
+			WarnRouteOnce(TEXT("look-explicit-expired"), TEXT("Input Router's explicit Look receiver is invalid; the current route blocks Look without falling back to Controller."));
+			return;
+		}
+		break;
+	case EGKitInputReceiverKind::ActiveGKitRig:
+	{
+		UGKitCameraOperatorComponent* Operator = ResolveActiveGKitRig(TEXT("Look"));
+		if (!IsValid(Operator)) return;
+		if (Operator->GetAimMode() != EGKitCameraAimMode::Controlled)
+		{
+			const FString Signature = FString::Printf(TEXT("active-rig-look-unsupported|%s"), *GetNameSafe(Operator));
+			WarnRouteOnce(Signature, TEXT("Input Router Look targets the Active GKit Rig, but its Camera Operator Rotation Source does not accept Look input. Select Controlled or route Look elsewhere."));
+			return;
+		}
+		Receiver = Operator;
+		break;
+	}
+	default:
+		return;
+	}
+	if (IsValid(Receiver) && Receiver->GetClass()->ImplementsInterface(UGKitInputReceiver::StaticClass()))
+	{
+		IGKitInputReceiver::Execute_ReceiveLook(Receiver, DeltaDegrees);
+		return;
+	}
+	if (IsValid(Receiver) && Receiver->GetClass()->ImplementsInterface(UGKitCameraLookReceiver::StaticClass()))
+	{
+		IGKitCameraLookReceiver::Execute_ReceiveCameraLook(Receiver, DeltaDegrees);
+		return;
+	}
+	const FString Signature = FString::Printf(TEXT("look-receiver-missing|%s"), *GetNameSafe(Receiver));
+	const FString Message = FString::Printf(TEXT("Input Router Look receiver %s does not implement GKit Input Receiver; no fallback was selected."), *GetNameSafe(Receiver));
+	WarnRouteOnce(Signature, *Message);
+}
+
+void UGKitInputRouterComponent::DispatchZoom(const float Axis)
+{
+	CompactInputRouteOverrides();
+	const FRuntimeInputRouteTarget Target = GetEffectiveZoomRoute();
+	APlayerController* Controller = GetLocalPlayerController();
+	UObject* Receiver = nullptr;
+	switch (Target.Kind)
+	{
+	case EGKitInputReceiverKind::Controller:
+		WarnRouteOnce(TEXT("zoom-controller-unsupported"), TEXT("Input Router Zoom route is set to Player Controller, which has no native Zoom input API; use Current Pawn or an explicit GKit Input Receiver."));
+		return;
+	case EGKitInputReceiverKind::CurrentPawn:
+		Receiver = IsValid(Controller) ? Controller->GetPawn() : nullptr;
+		break;
+	case EGKitInputReceiverKind::ExplicitReceiver:
+		Receiver = Target.ExplicitReceiver.Get();
+		if (!IsValid(Receiver))
+		{
+			WarnRouteOnce(TEXT("zoom-explicit-expired"), TEXT("Input Router's explicit Zoom receiver is invalid; the current route blocks Zoom without falling back."));
+			return;
+		}
+		break;
+	case EGKitInputReceiverKind::ActiveGKitRig:
+	{
+		UGKitCameraOperatorComponent* Operator = ResolveActiveGKitRig(TEXT("Zoom"));
+		if (!IsValid(Operator)) return;
+		if (!Operator->GetSpringArm())
+		{
+			const FString Signature = FString::Printf(TEXT("active-rig-zoom-no-arm|%s"), *GetNameSafe(Operator));
+			WarnRouteOnce(Signature, TEXT("Input Router Zoom targets the Active GKit Rig, but its Camera Operator has no GKit Spring Arm; the event is ignored."));
+			return;
+		}
+		Receiver = Operator;
+		break;
+	}
+	default:
+		return;
+	}
+	if (IsValid(Receiver) && Receiver->GetClass()->ImplementsInterface(UGKitInputReceiver::StaticClass()))
+	{
+		IGKitInputReceiver::Execute_ReceiveZoom(Receiver, Axis);
+		return;
+	}
+	const FString Signature = FString::Printf(TEXT("zoom-receiver-missing|%s"), *GetNameSafe(Receiver));
+	const FString Message = FString::Printf(TEXT("Input Router Zoom receiver %s does not implement GKit Input Receiver; no fallback was selected."), *GetNameSafe(Receiver));
+	WarnRouteOnce(Signature, *Message);
 }
 
 void UGKitInputRouterComponent::RefreshLoadingConfirmBinding(const EGKitApplicationPhase Phase)
@@ -358,6 +867,15 @@ void UGKitInputRouterComponent::RemoveGameplayBackBinding()
 	bHasGameplayBackBinding = false;
 }
 
+void UGKitInputRouterComponent::WarnConfigurationOnce(const FString& Signature, const TCHAR* Message)
+{
+	if (!ReportedConfigurationWarnings.Contains(Signature))
+	{
+		ReportedConfigurationWarnings.Add(Signature);
+		UE_LOG(LogGKitInputRouter, Warning, TEXT("%s"), Message);
+	}
+}
+
 void UGKitInputRouterComponent::ReconcileMappingContexts(
 	const EGKitApplicationPhase Phase,
 	const FGKitUIFlowPolicy& Policy,
@@ -374,33 +892,43 @@ void UGKitInputRouterComponent::ReconcileMappingContexts(
 	}
 
 	const bool bInspectActive = bInspectInputEnabled && Phase == EGKitApplicationPhase::Gameplay;
-	const bool bCinematicBlocksGameplay = bCinematicInputEnabled && bCinematicBlocksGameplayInput;
-	const bool bCameraBlocksGameplay = !CameraInputBlockOwners.IsEmpty();
+	const bool bCinematicInputEnabled = !CinematicInputOwners.IsEmpty();
+	bool bCameraInputBlocked = false;
+	bool bGameplayInputBlocked = false;
+	bool bInteractionInputBlocked = false;
+	for (const TPair<FGuid, FInputPolicyState>& PolicyOwner : InputPolicyOwners)
+	{
+		bCameraInputBlocked |= PolicyOwner.Value.bBlockCamera;
+		bGameplayInputBlocked |= PolicyOwner.Value.bBlockGameplay;
+		bInteractionInputBlocked |= PolicyOwner.Value.bBlockInteraction;
+	}
 	const bool bGameplayAvailable = Phase == EGKitApplicationPhase::Gameplay
 		&& Policy.InputMode != EGKitUIFlowInputMode::UIOnly
 		&& !bInspectActive
-		&& !bCinematicBlocksGameplay
-		&& !bCameraBlocksGameplay;
+		&& !bGameplayInputBlocked;
+	const bool bGameplayContextAvailable = Phase == EGKitApplicationPhase::Gameplay
+		&& Policy.InputMode != EGKitUIFlowInputMode::UIOnly
+		&& !bInspectActive;
 	const bool bInteractionAvailable = Phase == EGKitApplicationPhase::Gameplay
 		&& !Policy.bBlocksWorldInteraction
 		&& Policy.InputMode != EGKitUIFlowInputMode::UIOnly
 		&& !bInspectActive
-		&& !bCinematicBlocksGameplay
-		&& !bCameraBlocksGameplay;
-	bCameraInputAvailable = !bCameraBlocksGameplay
-		&& !bCinematicBlocksGameplay
-		&& (bGameplayAvailable || (Phase == EGKitApplicationPhase::Loading && Policy.InputMode != EGKitUIFlowInputMode::UIOnly));
+		&& !bInteractionInputBlocked;
+	const bool bCameraPhaseAvailable = (Phase == EGKitApplicationPhase::Gameplay
+		&& Policy.InputMode != EGKitUIFlowInputMode::UIOnly)
+		|| (Phase == EGKitApplicationPhase::Loading && Policy.InputMode != EGKitUIFlowInputMode::UIOnly);
+	bCameraInputAvailable = !bCameraInputBlocked && bCameraPhaseAvailable;
 	if (bOldCameraInputAvailable != bCameraInputAvailable)
 	{
 		UE_LOG(LogGKitInputRouter, Log,
-			TEXT("[CameraAvailabilityChanged][Frame=%llu] Controller=%s Phase=%d Available=%d GameplayAvailable=%d Inspect=%d Cinematic=%d CameraBlockOwners=%d UIInputMode=%d"),
+			TEXT("[CameraAvailabilityChanged][Frame=%llu] Controller=%s Phase=%d Available=%d GameplayAvailable=%d Inspect=%d CinematicContext=%d CameraPolicyOwners=%d UIInputMode=%d"),
 			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(GetLocalPlayerController()), static_cast<int32>(Phase),
-			bCameraInputAvailable, bGameplayAvailable, bInspectActive, bCinematicBlocksGameplay,
-			CameraInputBlockOwners.Num(), static_cast<int32>(Policy.InputMode));
+			bCameraInputAvailable, bGameplayAvailable, bInspectActive, bCinematicInputEnabled,
+			InputPolicyOwners.Num(), static_cast<int32>(Policy.InputMode));
 	}
 
 	TMap<UInputMappingContext*, int32> DesiredContexts;
-	const auto AddDesiredContext = [&DesiredContexts](UInputMappingContext* Context, const int32 Priority, const TCHAR* ContextLabel)
+	const auto AddDesiredContext = [this, &DesiredContexts](UInputMappingContext* Context, const int32 Priority, const TCHAR* ContextLabel)
 	{
 		if (!Context)
 		{
@@ -411,9 +939,12 @@ void UGKitInputRouterComponent::ReconcileMappingContexts(
 		{
 			if (*ExistingPriority != Priority)
 			{
-				UE_LOG(LogGKitInputRouter, Error,
-					TEXT("Input Profile assigns Mapping Context '%s' to role '%s' with conflicting priorities; the higher priority is used."),
+				const FString Signature = FString::Printf(TEXT("context-priority|%s|%d|%d"),
+					*Context->GetPathName(), *ExistingPriority, Priority);
+				const FString Message = FString::Printf(
+					TEXT("Input Profile assigns Mapping Context '%s' to multiple roles, including '%s', with conflicting priorities; the higher priority is used."),
 					*GetNameSafe(Context), ContextLabel);
+				WarnConfigurationOnce(Signature, *Message);
 				*ExistingPriority = FMath::Max(*ExistingPriority, Priority);
 			}
 			return;
@@ -434,7 +965,7 @@ void UGKitInputRouterComponent::ReconcileMappingContexts(
 		{
 			AddDesiredContext(Profile->UIMappingContext.LoadSynchronous(), Profile->UIMappingPriority, TEXT("UI"));
 		}
-		if (Phase == EGKitApplicationPhase::Gameplay && bGameplayAvailable)
+		if (bGameplayContextAvailable)
 		{
 			AddDesiredContext(Profile->GameplayMappingContext.LoadSynchronous(), Profile->GameplayMappingPriority, TEXT("Gameplay"));
 		}
@@ -488,9 +1019,12 @@ void UGKitInputRouterComponent::ReconcileMappingContexts(
 		int32 ExistingPriority = INDEX_NONE;
 		if (InputSubsystem->HasMappingContext(Desired.Key, ExistingPriority))
 		{
-			UE_LOG(LogGKitInputRouter, Warning,
+			const FString Signature = FString::Printf(TEXT("external-context|%s|%d|%d"),
+				*Desired.Key->GetPathName(), ExistingPriority, Desired.Value);
+			const FString Message = FString::Printf(
 				TEXT("Mapping Context '%s' is already active outside GKit at priority %d; Input Router leaves it untouched (requested priority %d)."),
 				*GetNameSafe(Desired.Key), ExistingPriority, Desired.Value);
+			WarnConfigurationOnce(Signature, *Message);
 			continue;
 		}
 
@@ -520,6 +1054,7 @@ void UGKitInputRouterComponent::RemoveManagedMappingContexts()
 
 void UGKitInputRouterComponent::SetAvailability(const bool bGameplayAvailable, const bool bInteractionAvailable)
 {
+	UpdateOwnedMoveInputBlock(GetLocalPlayerController(), !bGameplayAvailable);
 	const bool bOldGameplayAvailable = bGameplayInputAvailable;
 	const bool bOldInteractionAvailable = bWorldInteractionAvailable;
 	if (!bHasPublishedAvailability || bGameplayInputAvailable != bGameplayAvailable)
@@ -536,13 +1071,40 @@ void UGKitInputRouterComponent::SetAvailability(const bool bGameplayAvailable, c
 	if (bOldGameplayAvailable != bGameplayAvailable || bOldInteractionAvailable != bInteractionAvailable)
 	{
 		UE_LOG(LogGKitInputRouter, Log,
-			TEXT("[AvailabilityChanged][Frame=%llu] Controller=%s Phase=%d Gameplay=%d Camera=%d WorldInteraction=%d Inspect=%d Cinematic=%d CameraBlockOwners=%d UIInputMode=%d UIBlocksWorld=%d"),
+			TEXT("[AvailabilityChanged][Frame=%llu] Controller=%s Phase=%d Gameplay=%d Camera=%d WorldInteraction=%d Inspect=%d CinematicOwners=%d PolicyOwners=%d UIInputMode=%d UIBlocksWorld=%d"),
 			static_cast<unsigned long long>(GFrameCounter), *GetNameSafe(GetLocalPlayerController()),
 			static_cast<int32>(ApplicationSubsystem.IsValid() ? ApplicationSubsystem->GetApplicationPhase() : EGKitApplicationPhase::Boot),
 			bGameplayInputAvailable, bCameraInputAvailable, bWorldInteractionAvailable, bInspectInputEnabled,
-			bCinematicInputEnabled, CameraInputBlockOwners.Num(),
+			CinematicInputOwners.Num(), InputPolicyOwners.Num(),
 			static_cast<int32>(UIFlowSubsystem.IsValid() ? UIFlowSubsystem->GetEffectivePolicy().InputMode : EGKitUIFlowInputMode::GameAndUI),
 			UIFlowSubsystem.IsValid() && UIFlowSubsystem->GetEffectivePolicy().bBlocksWorldInteraction);
+	}
+}
+
+void UGKitInputRouterComponent::UpdateOwnedMoveInputBlock(
+	APlayerController* PlayerController, const bool bShouldBlock)
+{
+	APlayerController* PreviousController = MoveBlockController.Get();
+	if (PreviousController != PlayerController)
+	{
+		if (IsValid(PreviousController) && bOwnsMoveIgnoreCount)
+		{
+			PreviousController->SetIgnoreMoveInput(false);
+		}
+		MoveBlockController = PlayerController;
+		bOwnsMoveIgnoreCount = false;
+	}
+
+	if (!IsValid(PlayerController)) return;
+	if (bShouldBlock && !bOwnsMoveIgnoreCount)
+	{
+		PlayerController->SetIgnoreMoveInput(true);
+		bOwnsMoveIgnoreCount = true;
+	}
+	else if (!bShouldBlock && bOwnsMoveIgnoreCount)
+	{
+		PlayerController->SetIgnoreMoveInput(false);
+		bOwnsMoveIgnoreCount = false;
 	}
 }
 
@@ -639,7 +1201,7 @@ void UGKitInputRouterComponent::HandleGameplayBackAction(const FInputActionValue
 
 	const EGKitApplicationPhase Phase = ApplicationSubsystem->GetApplicationPhase();
 	if ((Phase != EGKitApplicationPhase::Gameplay && Phase != EGKitApplicationPhase::Paused)
-		|| bCinematicInputEnabled)
+		|| !CinematicInputOwners.IsEmpty())
 	{
 		return;
 	}
@@ -678,15 +1240,35 @@ void UGKitInputRouterComponent::SetInspectInputEnabled(const bool bEnabled)
 	RefreshInputRouting();
 }
 
-void UGKitInputRouterComponent::SetCinematicInputEnabled(const bool bEnabled, const bool bBlockGameplayInput)
+void UGKitInputRouterComponent::SetCinematicInputEnabled(const FGuid SessionOwner, const bool bEnabled)
 {
-	if (bCinematicInputEnabled == bEnabled && (!bEnabled || bCinematicBlocksGameplayInput == bBlockGameplayInput))
-	{
-		return;
-	}
-	bCinematicInputEnabled = bEnabled;
-	bCinematicBlocksGameplayInput = bEnabled && bBlockGameplayInput;
+	if (!SessionOwner.IsValid()) return;
+	const bool bChanged = bEnabled ? !CinematicInputOwners.Contains(SessionOwner) : CinematicInputOwners.Contains(SessionOwner);
+	if (!bChanged) return;
+	if (bEnabled) CinematicInputOwners.Add(SessionOwner);
+	else CinematicInputOwners.Remove(SessionOwner);
 	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::SetInputPolicy(const FGuid PolicyOwner, const bool bBlockCamera,
+	const bool bBlockGameplay, const bool bBlockInteraction)
+{
+	if (!PolicyOwner.IsValid()) return;
+	FInputPolicyState NewPolicy;
+	NewPolicy.bBlockCamera = bBlockCamera;
+	NewPolicy.bBlockGameplay = bBlockGameplay;
+	NewPolicy.bBlockInteraction = bBlockInteraction;
+	if (NewPolicy.IsEmpty()) InputPolicyOwners.Remove(PolicyOwner);
+	else InputPolicyOwners.Add(PolicyOwner, NewPolicy);
+	RefreshInputRouting();
+}
+
+void UGKitInputRouterComponent::ClearInputPolicy(const FGuid PolicyOwner)
+{
+	if (!PolicyOwner.IsValid()) return;
+	const bool bPolicyChanged = InputPolicyOwners.Remove(PolicyOwner) > 0;
+	const bool bCinematicChanged = CinematicInputOwners.Remove(PolicyOwner) > 0;
+	if (bPolicyChanged || bCinematicChanged) RefreshInputRouting();
 }
 
 void UGKitInputRouterComponent::SetCameraInputBlocked(const FGuid PolicyOwner, const bool bBlocked)
@@ -695,26 +1277,26 @@ void UGKitInputRouterComponent::SetCameraInputBlocked(const FGuid PolicyOwner, c
 	{
 		return;
 	}
-	const bool bChanged = bBlocked ? !CameraInputBlockOwners.Contains(PolicyOwner) : CameraInputBlockOwners.Contains(PolicyOwner);
+	const FInputPolicyState* Existing = InputPolicyOwners.Find(PolicyOwner);
+	const bool bChanged = !Existing || Existing->bBlockCamera != bBlocked;
 	if (!bChanged)
 	{
 		return;
 	}
-	if (bBlocked)
-	{
-		CameraInputBlockOwners.Add(PolicyOwner);
-	}
-	else
-	{
-		CameraInputBlockOwners.Remove(PolicyOwner);
-	}
+	FInputPolicyState State = Existing ? *Existing : FInputPolicyState();
+	State.bBlockCamera = bBlocked;
+	if (State.IsEmpty()) InputPolicyOwners.Remove(PolicyOwner);
+	else InputPolicyOwners.Add(PolicyOwner, State);
 	RefreshInputRouting();
 }
 
 void UGKitInputRouterComponent::ClearCameraInputPolicy(const FGuid PolicyOwner)
 {
-	if (PolicyOwner.IsValid() && CameraInputBlockOwners.Remove(PolicyOwner) > 0)
+	if (!PolicyOwner.IsValid()) return;
+	if (FInputPolicyState* State = InputPolicyOwners.Find(PolicyOwner))
 	{
+		State->bBlockCamera = false;
+		if (State->IsEmpty()) InputPolicyOwners.Remove(PolicyOwner);
 		RefreshInputRouting();
 	}
 }

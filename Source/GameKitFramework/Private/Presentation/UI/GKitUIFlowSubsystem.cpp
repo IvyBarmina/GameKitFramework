@@ -7,6 +7,7 @@
 #include "Input/CommonUIActionRouterBase.h"
 #include "Input/UIActionBindingHandle.h"
 #include "Presentation/UI/GKitScreenRegistry.h"
+#include "Presentation/UI/GKitUIRootWidget.h"
 #include "Widgets/CommonActivatableWidgetContainer.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogGKitUIFlow, Log, All);
@@ -21,6 +22,13 @@ bool IsStackRootContent(const UCommonActivatableWidgetStack* Stack, const UCommo
 
 void UGKitUIFlowSubsystem::Deinitialize()
 {
+	if (!TemporaryHUDSuppressionOwners.IsEmpty())
+	{
+		if (UGKitUIRootWidget* Root = SuppressedHUDRoot.Get()) Root->SetGameplayHUDVisible(bHUDVisibleBeforeSuppression);
+	}
+	SuppressedHUDRoot.Reset();
+	TemporaryHUDSuppressionOwners.Reset();
+	TemporaryInputSuppressionOwners.Reset();
 	UnbindStackDelegates();
 	WindowStack.Reset();
 	ModalStack.Reset();
@@ -72,7 +80,17 @@ void UGKitUIFlowSubsystem::RegisterStacks(
 
 void UGKitUIFlowSubsystem::RegisterActiveUIRoot(UGKitUIRootWidget* InRoot)
 {
+	if (ActiveUIRoot.Get() == InRoot) return;
+	if (UGKitUIRootWidget* PreviousRoot = SuppressedHUDRoot.Get())
+		PreviousRoot->SetGameplayHUDVisible(bHUDVisibleBeforeSuppression);
+	SuppressedHUDRoot.Reset();
 	ActiveUIRoot = InRoot;
+	if (InRoot && !TemporaryHUDSuppressionOwners.IsEmpty())
+	{
+		bHUDVisibleBeforeSuppression = InRoot->IsGameplayHUDVisible();
+		SuppressedHUDRoot = InRoot;
+		InRoot->SetGameplayHUDVisible(false);
+	}
 }
 
 bool UGKitUIFlowSubsystem::HasNoActiveEntries() const
@@ -727,4 +745,36 @@ void UGKitUIFlowSubsystem::CleanupInvalidRoutes()
 			It.RemoveCurrent();
 		}
 	}
+}
+
+void UGKitUIFlowSubsystem::SetTemporaryPresentationPolicy(const FGuid PolicyOwner, const bool bSuppressInput, const bool bHideHUD)
+{
+	if (!PolicyOwner.IsValid()) return;
+	SetTemporaryInputSuppressed(PolicyOwner, bSuppressInput);
+	const bool bWasHidden = !TemporaryHUDSuppressionOwners.IsEmpty();
+	if (bHideHUD) TemporaryHUDSuppressionOwners.Add(PolicyOwner);
+	else TemporaryHUDSuppressionOwners.Remove(PolicyOwner);
+	const bool bHidden = !TemporaryHUDSuppressionOwners.IsEmpty();
+	if (bWasHidden != bHidden)
+	{
+		if (bHidden)
+		{
+			if (UGKitUIRootWidget* Root = ActiveUIRoot.Get())
+			{
+				bHUDVisibleBeforeSuppression = Root->IsGameplayHUDVisible();
+				SuppressedHUDRoot = Root;
+				Root->SetGameplayHUDVisible(false);
+			}
+		}
+		else
+		{
+			if (UGKitUIRootWidget* Root = SuppressedHUDRoot.Get()) Root->SetGameplayHUDVisible(bHUDVisibleBeforeSuppression);
+			SuppressedHUDRoot.Reset();
+		}
+	}
+}
+
+void UGKitUIFlowSubsystem::ClearTemporaryPresentationPolicy(const FGuid PolicyOwner)
+{
+	SetTemporaryPresentationPolicy(PolicyOwner, false, false);
 }

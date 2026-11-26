@@ -95,11 +95,25 @@ public:
 	UFUNCTION(BlueprintPure, Category="GKit|Interaction|Trace")
 	USceneComponent* GetTraceSourceComponent() const;
 	void SetTraceSourceComponentOverride(USceneComponent* SourceComponent);
+	/** Legacy adapter overload. The owner token prevents another system from clearing or replacing this override. */
+	void SetTraceSourceComponentOverride(USceneComponent* SourceComponent, UObject* OwnerToken);
 	void ClearTraceSourceComponentOverride();
+	void ClearTraceSourceComponentOverride(UObject* OwnerToken);
 
 	/** Legacy adapter seam for SceneComponent traces. Explicit PlayerView always uses its owning local PlayerController. */
-	void SetViewpointProvider(FGKitInteractorViewpointProvider Provider) { TraceViewpointProvider = MoveTemp(Provider); }
-	void ClearViewpointProvider() { TraceViewpointProvider.Unbind(); }
+	void SetViewpointProvider(FGKitInteractorViewpointProvider Provider)
+	{
+		TraceViewpointProvider = MoveTemp(Provider);
+		TraceViewpointProviderOwner.Reset();
+	}
+	/** Owner-scoped legacy adapter overload used by TraceSync compatibility. */
+	void SetViewpointProvider(FGKitInteractorViewpointProvider Provider, UObject* OwnerToken);
+	void ClearViewpointProvider()
+	{
+		TraceViewpointProvider.Unbind();
+		TraceViewpointProviderOwner.Reset();
+	}
+	void ClearViewpointProvider(UObject* OwnerToken);
 
 	UFUNCTION(BlueprintCallable, Category="GKit|Interaction|Proximity Direct")
 	void SetProximityDirectEnabled(bool bEnabled);
@@ -210,7 +224,9 @@ private:
 	FTimerHandle RefreshTimer;
 	TWeakObjectPtr<APlayerController> PointerController;
 	TWeakObjectPtr<USceneComponent> TraceSourceComponentOverride;
+	TWeakObjectPtr<UObject> TraceSourceComponentOverrideOwner;
 	FGKitInteractorViewpointProvider TraceViewpointProvider;
+	TWeakObjectPtr<UObject> TraceViewpointProviderOwner;
 	TWeakObjectPtr<UGKitInputRouterComponent> InputRouter;
 	TWeakObjectPtr<UEnhancedInputComponent> BoundInputComponent;
 	TWeakObjectPtr<UGKitInputProfile> BoundInputProfile;
@@ -240,7 +256,7 @@ private:
 	TWeakObjectPtr<AActor> ActiveInputTargets[4];
 
 	void SyncRuntimeSources();
-	void SyncInputBindings();
+	void SyncInputBindings(bool bForceRebind = false);
 	void RemoveInputBindings();
 	UFUNCTION() void HandlePawnRestarted(APawn* Pawn);
 	void LogInteractionInputOnce(const TCHAR* InputName);

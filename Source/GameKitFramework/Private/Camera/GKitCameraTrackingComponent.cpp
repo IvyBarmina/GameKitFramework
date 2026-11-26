@@ -1,9 +1,11 @@
 #include "Camera/GKitCameraTrackingComponent.h"
 
+#include "Camera/CameraComponent.h"
 #include "Components/PrimitiveComponent.h"
+#include "DrawDebugHelpers.h"
 #include "GameFramework/Actor.h"
-#include "GameFramework/Pawn.h"
-#include "GameFramework/Character.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogGKitCameraTracking, Log, All);
 
 UGKitCameraTrackingComponent::UGKitCameraTrackingComponent(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
@@ -14,28 +16,48 @@ UGKitCameraTrackingComponent::UGKitCameraTrackingComponent(const FObjectInitiali
 void UGKitCameraTrackingComponent::BeginPlay()
 {
 	Super::BeginPlay();
+	RebaseAuthoredWorldRotation();
+	if (TrackingSource == EGKitCameraTrackingSource::Actor && IsValid(TargetActor))
+	{
+		CapturedSourceRotation = TargetActor->GetActorQuat();
+	}
+	else if ((TrackingSource == EGKitCameraTrackingSource::Component || TrackingSource == EGKitCameraTrackingSource::Socket)
+		&& IsValid(TargetComponent))
+	{
+		if (TargetSocket.IsNone()) CapturedSourceRotation = TargetComponent->GetComponentQuat();
+		else if (TargetComponent->DoesSocketExist(TargetSocket)) CapturedSourceRotation = TargetComponent->GetSocketQuaternion(TargetSocket);
+	}
+	if (TrackingSource == EGKitCameraTrackingSource::WorldTransform)
+	{
+		if (WorldTransform.ContainsNaN()) WorldTransform = GetComponentTransform();
+		DesiredWorldTransform = WorldTransform;
+	}
+}
+
+void UGKitCameraTrackingComponent::RebaseAuthoredWorldRotation()
+{
 	AuthoredWorldRotation = GetComponentQuat();
-	bHasAuthoredWorldRotation = !AuthoredWorldRotation.ContainsNaN();
 }
 
 void UGKitCameraTrackingComponent::InvalidateFilter(const bool bSnap)
 {
-	// Keep the last resolved transform when a source changes without a snap so the
-	// next evaluation can damp from the current camera anchor to the new source.
 	if (bSnap) bInitialized = false;
 	bSnapPending = bSnap;
-	bReturningLookAhead = false;
+	LastEvaluatedFrame = MAX_uint64;
 	CurrentLookAheadOffset = FVector::ZeroVector;
 	StopReturnStartOffset = FVector::ZeroVector;
 	StopReturnElapsed = 0.0f;
-	LastEvaluatedFrame = MAX_uint64;
+	bReturningLookAhead = false;
 }
 
 void UGKitCameraTrackingComponent::SetTargetActor(AActor* NewTarget, const bool bSnap)
 {
 	TargetActor = IsValid(NewTarget) ? NewTarget : nullptr;
-	TargetComponent = IsValid(NewTarget) ? NewTarget->GetRootComponent() : nullptr;
-	TrackingSource = EGKitCameraTrackingSource::Actor;
+	TargetComponent = nullptr;
+	TargetSocket = NAME_None;
+	TrackingSource = IsValid(NewTarget) ? EGKitCameraTrackingSource::Actor : EGKitCameraTrackingSource::None;
+	if (IsValid(NewTarget)) CapturedSourceRotation = NewTarget->GetActorQuat();
+	bWarnedInvalidSource = false;
 	InvalidateFilter(bSnap);
 }
 
@@ -44,19 +66,91 @@ void UGKitCameraTrackingComponent::SetTargetComponent(USceneComponent* NewTarget
 	TargetComponent = IsValid(NewTarget) ? NewTarget : nullptr;
 	TargetActor = IsValid(NewTarget) ? NewTarget->GetOwner() : nullptr;
 	TargetSocket = Socket;
-	TrackingSource = Socket.IsNone() ? EGKitCameraTrackingSource::Component : EGKitCameraTrackingSource::Socket;
+	TrackingSource = IsValid(NewTarget)
+		? (Socket.IsNone() ? EGKitCameraTrackingSource::Component : EGKitCameraTrackingSource::Socket)
+		: EGKitCameraTrackingSource::None;
+	if (IsValid(NewTarget))
+	{
+		CapturedSourceRotation = Socket.IsNone() ? NewTarget->GetComponentQuat() : NewTarget->GetSocketQuaternion(Socket);
+	}
+	bWarnedInvalidSource = false;
+	InvalidateFilter(bSnap);
+}
+
+void UGKitCameraTrackingComponent::SetWorldTransform(FTransform NewWorldTransform, const bool bSnap)
+{
+	if (NewWorldTransform.ContainsNaN()) return;
+	WorldTransform = NewWorldTransform;
+	TargetActor = nullptr;
+	TargetComponent = nullptr;
+	TargetSocket = NAME_None;
+	TrackingSource = EGKitCameraTrackingSource::WorldTransform;
+	CapturedSourceRotation = NewWorldTransform.GetRotation();
+	bWarnedInvalidSource = false;
 	InvalidateFilter(bSnap);
 }
 
 void UGKitCameraTrackingComponent::SetWorldPoint(const FVector NewWorldPoint, const bool bSnap)
 {
 	if (NewWorldPoint.ContainsNaN()) return;
-	WorldPoint = NewWorldPoint;
-	TrackingSource = EGKitCameraTrackingSource::WorldPoint;
+	FTransform Transform = WorldTransform;
+	Transform.SetLocation(NewWorldPoint);
+	SetWorldTransform(Transform, bSnap);
+}
+
+void UGKitCameraTrackingComponent::ClearTarget(const bool bSnap)
+{
+	TrackingSource = EGKitCameraTrackingSource::None;
 	TargetActor = nullptr;
 	TargetComponent = nullptr;
 	TargetSocket = NAME_None;
+	bWarnedInvalidSource = false;
 	InvalidateFilter(bSnap);
+}
+
+FGKitCameraTarget UGKitCameraTrackingComponent::CaptureTarget(EGKitCameraTargetAction& OutAction) const
+{
+	FGKitCameraTarget Result;
+	OutAction = EGKitCameraTargetAction::Clear;
+	switch (TrackingSource)
+	{
+	case EGKitCameraTrackingSource::Actor:
+		if (IsValid(TargetActor)) { Result.Actor = TargetActor; OutAction = EGKitCameraTargetAction::Set; }
+		break;
+	case EGKitCameraTrackingSource::Component:
+	case EGKitCameraTrackingSource::Socket:
+		if (IsValid(TargetComponent))
+		{
+			Result.Actor = TargetActor;
+			Result.Component = TargetComponent;
+			Result.Socket = TargetSocket;
+			OutAction = EGKitCameraTargetAction::Set;
+		}
+		break;
+	case EGKitCameraTrackingSource::WorldTransform:
+		Result.bUseWorldTransform = true;
+		Result.WorldTransform = WorldTransform;
+		OutAction = EGKitCameraTargetAction::Set;
+		break;
+	default:
+		break;
+	}
+	return Result;
+}
+
+void UGKitCameraTrackingComponent::ApplyTarget(const FGKitCameraTarget& Target,
+	const EGKitCameraTargetAction Action, const bool bSnap)
+{
+	if (Action == EGKitCameraTargetAction::Keep) return;
+	if (Action == EGKitCameraTargetAction::Clear) { ClearTarget(bSnap); return; }
+	if (!Target.IsValidTarget()) { UE_LOG(LogGKitCameraTracking, Warning, TEXT("Invalid target supplied to %s."), *GetNameSafe(this)); return; }
+	if (Target.bUseWorldTransform) { SetWorldTransform(Target.WorldTransform, bSnap); return; }
+	if (IsValid(Target.Component))
+	{
+		SetTargetComponent(Target.Component, Target.Socket, bSnap);
+		return;
+	}
+	SetTargetActor(Target.Actor, bSnap);
 }
 
 void UGKitCameraTrackingComponent::SetTrackingSettings(const FGKitCameraTrackingSettings& NewSettings, const bool bSnap)
@@ -65,48 +159,49 @@ void UGKitCameraTrackingComponent::SetTrackingSettings(const FGKitCameraTracking
 	if (bSnap) SnapToTarget();
 }
 
+void UGKitCameraTrackingComponent::SetNormalizedZoomAlpha(const float Value)
+{
+	NormalizedZoomAlpha = FMath::Clamp(Value, 0.0f, 1.0f);
+}
+
 void UGKitCameraTrackingComponent::SnapToTarget()
 {
 	bSnapPending = true;
 	bInitialized = false;
+	LastEvaluatedFrame = MAX_uint64;
 	CurrentLookAheadOffset = FVector::ZeroVector;
 	StopReturnStartOffset = FVector::ZeroVector;
 	StopReturnElapsed = 0.0f;
 	bReturningLookAhead = false;
-	LastEvaluatedFrame = MAX_uint64;
 }
 
 bool UGKitCameraTrackingComponent::ResolveSource(FTransform& OutTransform, FVector& OutVelocity) const
 {
 	OutTransform = FTransform::Identity;
 	OutVelocity = FVector::ZeroVector;
-	if (TrackingSource == EGKitCameraTrackingSource::WorldPoint)
+	switch (TrackingSource)
 	{
-		if (WorldPoint.ContainsNaN()) return false;
-		OutTransform.SetLocation(WorldPoint);
+	case EGKitCameraTrackingSource::WorldTransform:
+		if (WorldTransform.ContainsNaN()) return false;
+		OutTransform = WorldTransform;
 		return true;
-	}
-
-	if (!IsValid(TargetActor) || TargetActor->GetWorld() != GetWorld()) return false;
-	OutVelocity = TargetActor->GetVelocity();
-	USceneComponent* Component = TargetComponent;
-	if (!IsValid(Component)) Component = TargetActor->GetRootComponent();
-	if (!IsValid(Component))
-	{
+	case EGKitCameraTrackingSource::Actor:
+		if (!IsValid(TargetActor) || TargetActor->GetWorld() != GetWorld()) return false;
 		OutTransform = TargetActor->GetActorTransform();
-		return true;
+		OutVelocity = TargetActor->GetVelocity();
+		return !OutTransform.ContainsNaN();
+	case EGKitCameraTrackingSource::Component:
+	case EGKitCameraTrackingSource::Socket:
+		if (!IsValid(TargetComponent) || TargetComponent->GetWorld() != GetWorld()) return false;
+		if (!TargetSocket.IsNone() && !TargetComponent->DoesSocketExist(TargetSocket)) return false;
+		OutTransform = TargetSocket.IsNone()
+			? TargetComponent->GetComponentTransform()
+			: TargetComponent->GetSocketTransform(TargetSocket, RTS_World);
+		OutVelocity = IsValid(TargetActor) ? TargetActor->GetVelocity() : FVector::ZeroVector;
+		return !OutTransform.ContainsNaN();
+	default:
+		return false;
 	}
-
-	if (TrackingSource == EGKitCameraTrackingSource::Socket && !TargetSocket.IsNone())
-	{
-		if (!Component->DoesSocketExist(TargetSocket)) return false;
-		OutTransform = Component->GetSocketTransform(TargetSocket, RTS_World);
-	}
-	else
-	{
-		OutTransform = Component->GetComponentTransform();
-	}
-	return !OutTransform.ContainsNaN();
 }
 
 bool UGKitCameraTrackingComponent::HasValidTrackingSource() const
@@ -118,50 +213,77 @@ bool UGKitCameraTrackingComponent::HasValidTrackingSource() const
 
 FTransform UGKitCameraTrackingComponent::EvaluateTracking(const float DeltaTime, const bool bForceSnap)
 {
-	const uint64 Frame = GFrameCounter;
-	if (!bForceSnap && !bSnapPending && LastEvaluatedFrame == Frame) return ResolvedWorldTransform;
-	LastEvaluatedFrame = Frame;
+	if (!bForceSnap && !bSnapPending && LastEvaluatedFrame == GFrameCounter) return ResolvedWorldTransform;
+	LastEvaluatedFrame = GFrameCounter;
 
 	FTransform SourceTransform;
 	FVector TargetVelocity;
 	if (!ResolveSource(SourceTransform, TargetVelocity))
 	{
+		if (TrackingSource != EGKitCameraTrackingSource::None && !bWarnedInvalidSource)
+		{
+			UE_LOG(LogGKitCameraTracking, Warning, TEXT("Tracking source on %s is invalid or unavailable."), *GetNameSafe(this));
+			bWarnedInvalidSource = true;
+		}
 		if (!bInitialized)
 		{
 			ResolvedWorldTransform = GetComponentTransform();
+			DesiredWorldTransform = ResolvedWorldTransform;
 			bInitialized = true;
 		}
+		bSnapPending = false;
 		return ResolvedWorldTransform;
 	}
+	bWarnedInvalidSource = false;
 
-	FTransform DesiredTransform = SourceTransform;
 	const FGKitCameraTrackingSettings& Settings = TrackingSettings;
-	const FQuat BaseRotation = Settings.bTrackTargetRotation
-		? SourceTransform.GetRotation()
-		: (bHasAuthoredWorldRotation ? AuthoredWorldRotation : GetComponentQuat());
-	if (Settings.OffsetSpace == EGKitCameraOffsetSpace::TargetLocal)
+	FQuat BaseRotation = AuthoredWorldRotation;
+	switch (Settings.RotationBinding)
 	{
-		DesiredTransform.AddToTranslation(SourceTransform.TransformVectorNoScale(Settings.PositionOffset));
-		DesiredTransform.SetRotation((BaseRotation * Settings.RotationOffset.Quaternion()).GetNormalized());
+	case EGKitCameraRotationBinding::TargetYaw:
+		BaseRotation = FRotator(0.0f, SourceTransform.Rotator().Yaw, 0.0f).Quaternion();
+		break;
+	case EGKitCameraRotationBinding::TargetRotation:
+		BaseRotation = SourceTransform.GetRotation();
+		break;
+	case EGKitCameraRotationBinding::CaptureOnAssign:
+		BaseRotation = CapturedSourceRotation;
+		break;
+	default:
+		break;
 	}
-	else
-	{
-		DesiredTransform.AddToTranslation(Settings.PositionOffset);
-		DesiredTransform.SetRotation(Settings.RotationOffset.Quaternion() * BaseRotation);
-	}
+	const FQuat RotationOffset = Settings.RotationOffset.Quaternion();
+	FQuat DesiredRotation = Settings.OffsetSpace == EGKitCameraOffsetSpace::TargetLocal
+		? (BaseRotation * RotationOffset).GetNormalized()
+		: (RotationOffset * BaseRotation).GetNormalized();
+	FVector DesiredLocation = SourceTransform.GetLocation();
+	DesiredLocation += Settings.OffsetSpace == EGKitCameraOffsetSpace::TargetLocal
+		? SourceTransform.GetRotation().RotateVector(Settings.PositionOffset)
+		: Settings.PositionOffset;
 
 	float ZoomScale = 1.0f;
-	if (const FRichCurve* ZoomCurve = LookAheadByZoomCurve.GetRichCurveConst(); ZoomCurve && ZoomCurve->GetNumKeys() > 0)
+	if (const FRichCurve* Curve = LookAheadByZoomCurve.GetRichCurveConst(); Curve && Curve->GetNumKeys() > 0)
 	{
-		ZoomScale = FMath::Clamp(ZoomCurve->Eval(NormalizedZoomAlpha, NormalizedZoomAlpha), 0.0f, 1.0f);
+		ZoomScale = FMath::Clamp(Curve->Eval(NormalizedZoomAlpha, NormalizedZoomAlpha), 0.0f, 1.0f);
 	}
 	FVector DesiredLookAhead = (TargetVelocity * FMath::Max(0.0f, Settings.VelocityLookAheadSeconds))
 		.GetClampedToMaxSize(FMath::Max(0.0f, Settings.MaximumLookAheadDistance) * ZoomScale);
 	if (DesiredLookAhead.ContainsNaN()) DesiredLookAhead = FVector::ZeroVector;
 
 	const float SafeDelta = FMath::Max(0.0f, DeltaTime);
-	const bool bSnap = bForceSnap || bSnapPending || !bInitialized || SafeDelta <= 0.0f
-		|| (TeleportSnapDistance > 0.0f && FVector::Dist(DesiredTransform.GetLocation(), ResolvedWorldTransform.GetLocation()) > TeleportSnapDistance);
+	const bool bSnap = bForceSnap || bSnapPending || !bInitialized
+		|| (TeleportSnapDistance > 0.0f && FVector::Dist(DesiredLocation, ResolvedWorldTransform.GetLocation()) > TeleportSnapDistance);
+	if (SafeDelta <= 0.0f && !bSnap)
+	{
+		DesiredLocation += CurrentLookAheadOffset;
+		DesiredWorldTransform = FTransform(DesiredRotation, DesiredLocation, GetComponentScale());
+		return ResolvedWorldTransform;
+	}
+	// Desired is the authored/filter input, not the filtered result. Keep it available
+	// for diagnostics even when this frame has no time to advance the filter.
+	DesiredWorldTransform = FTransform(DesiredRotation, DesiredLocation, GetComponentScale());
+	FVector ResolvedLocation = DesiredLocation;
+	FQuat ResolvedRotation = DesiredRotation;
 	if (bSnap)
 	{
 		CurrentLookAheadOffset = DesiredLookAhead;
@@ -190,31 +312,77 @@ FTransform UGKitCameraTrackingComponent::EvaluateTracking(const float DeltaTime,
 	{
 		bReturningLookAhead = false;
 		StopReturnElapsed = 0.0f;
-		const float Speed = FMath::Max(0.0f, Settings.LookAheadDampingSpeed);
-		CurrentLookAheadOffset = Speed > 0.0f ? FMath::VInterpTo(CurrentLookAheadOffset, DesiredLookAhead, SafeDelta, Speed) : DesiredLookAhead;
+		const float Alpha = 1.0f - FMath::Exp(-FMath::Max(0.0f, Settings.LookAheadDampingSpeed) * SafeDelta);
+		CurrentLookAheadOffset = FMath::Lerp(CurrentLookAheadOffset, DesiredLookAhead, FMath::Clamp(Alpha, 0.0f, 1.0f));
 	}
+	DesiredLocation += CurrentLookAheadOffset;
 
-	DesiredTransform.AddToTranslation(CurrentLookAheadOffset);
-	if (!bSnap)
+	if (!bSnap && SafeDelta > 0.0f)
 	{
+		const float PositionAlpha = 1.0f - FMath::Exp(-FMath::Max(0.0f, Settings.PositionDampingSpeed) * SafeDelta);
+		const float RotationAlpha = 1.0f - FMath::Exp(-FMath::Max(0.0f, Settings.RotationDampingSpeed) * SafeDelta);
 		if (Settings.PositionDampingSpeed > 0.0f)
 		{
-			DesiredTransform.SetLocation(FMath::VInterpTo(ResolvedWorldTransform.GetLocation(), DesiredTransform.GetLocation(), SafeDelta, Settings.PositionDampingSpeed));
+			ResolvedLocation = FMath::Lerp(ResolvedWorldTransform.GetLocation(), DesiredLocation, FMath::Clamp(PositionAlpha, 0.0f, 1.0f));
 		}
 		if (Settings.RotationDampingSpeed > 0.0f)
 		{
-			DesiredTransform.SetRotation(FMath::QInterpTo(ResolvedWorldTransform.GetRotation(), DesiredTransform.GetRotation(), SafeDelta, Settings.RotationDampingSpeed));
+			ResolvedRotation = FQuat::Slerp(ResolvedWorldTransform.GetRotation(), DesiredRotation, FMath::Clamp(RotationAlpha, 0.0f, 1.0f)).GetNormalized();
 		}
 	}
-	else if (!Settings.bTrackTargetRotation)
-	{
-		DesiredTransform.SetRotation(GetComponentQuat());
-	}
 
-	ResolvedWorldTransform = DesiredTransform;
-	SetWorldLocationAndRotation(DesiredTransform.GetLocation(), DesiredTransform.GetRotation(), false, nullptr,
+	ResolvedWorldTransform = FTransform(ResolvedRotation, ResolvedLocation, GetComponentScale());
+	SetWorldLocationAndRotation(ResolvedWorldTransform.GetLocation(), ResolvedWorldTransform.GetRotation(), false, nullptr,
 		bSnap ? ETeleportType::TeleportPhysics : ETeleportType::None);
 	bInitialized = true;
 	bSnapPending = false;
 	return ResolvedWorldTransform;
+}
+
+void UGKitCameraTrackingComponent::DrawDebugTracking() const
+{
+	UWorld* World = GetWorld();
+	if (!World || !bInitialized) return;
+
+	FTransform SourceTransform;
+	FVector SourceVelocity;
+	if (ResolveSource(SourceTransform, SourceVelocity))
+	{
+		(void)SourceVelocity;
+		const FVector SourceLocation = SourceTransform.GetLocation();
+		DrawDebugPoint(World, SourceLocation, 14.0f, FColor::Yellow, false, 0.0f);
+		DrawDebugDirectionalArrow(World, SourceLocation,
+			SourceLocation + SourceTransform.GetUnitAxis(EAxis::X) * 35.0f,
+			9.0f, FColor::Yellow, false, 0.0f, 0, 1.5f);
+	}
+
+	const FVector DesiredLocation = DesiredWorldTransform.GetLocation();
+	const FVector ResolvedLocation = ResolvedWorldTransform.GetLocation();
+	DrawDebugPoint(World, DesiredLocation, 12.0f, FColor(255, 128, 0), false, 0.0f);
+	DrawDebugPoint(World, ResolvedLocation, 16.0f, FColor::Green, false, 0.0f);
+	DrawDebugDirectionalArrow(World, DesiredLocation,
+		DesiredLocation + DesiredWorldTransform.GetUnitAxis(EAxis::X) * 32.0f,
+		8.0f, FColor(255, 128, 0), false, 0.0f, 0, 1.5f);
+	DrawDebugDirectionalArrow(World, ResolvedLocation,
+		ResolvedLocation + ResolvedWorldTransform.GetUnitAxis(EAxis::X) * 42.0f,
+		10.0f, FColor::Green, false, 0.0f, 0, 2.0f);
+	if (!DesiredLocation.Equals(ResolvedLocation, 0.5f))
+	{
+		const FVector Gap = DesiredLocation - ResolvedLocation;
+		const float GapDistance = Gap.Size();
+		const FVector DisplayEnd = ResolvedLocation + Gap.GetSafeNormal() * FMath::Min(GapDistance, 300.0f);
+		DrawDebugLine(World, ResolvedLocation, DisplayEnd, FColor::Red, false, 0.0f, 0, 1.25f);
+		if (GapDistance > 300.0f)
+		{
+			DrawDebugString(World, DisplayEnd, FString::Printf(TEXT("Position gap: %.0f cm"), GapDistance),
+				nullptr, FColor::Red, 0.0f, true);
+		}
+	}
+	const float AngularGapDegrees = FMath::RadiansToDegrees(DesiredWorldTransform.GetRotation().AngularDistance(ResolvedWorldTransform.GetRotation()));
+	if (AngularGapDegrees > 0.1f)
+	{
+		const FVector Midpoint = (DesiredLocation + ResolvedLocation) * 0.5f;
+		DrawDebugString(World, Midpoint, FString::Printf(TEXT("Rotation gap: %.1f deg"), AngularGapDegrees), nullptr,
+			FColor::Red, 0.0f, true);
+	}
 }

@@ -25,7 +25,6 @@ public class GameKitFrameworkEditor : ModuleRules
 			"Settings",
 			"Projects",
 			"GameplayTags",
-			"PropertyEditor",
 			"InputCore"
 		});
 

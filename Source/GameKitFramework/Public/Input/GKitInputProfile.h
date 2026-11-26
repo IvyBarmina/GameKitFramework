@@ -55,6 +55,23 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Camera")
 	TSoftObjectPtr<UInputAction> CameraZoomAction;
 
+	/** Global fallback for new players and players without a saved Look override. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Camera|Look", meta=(ClampMin="0.01", ClampMax="3.0", Units="deg", DisplayName="Mouse Look Sensitivity", ToolTip="Degrees per raw mouse-count unit. A player's saved override takes precedence."))
+	float MouseLookSensitivity = 0.12f;
+
+	/** Global fallback for new players and players without a saved Look override. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Camera|Look", meta=(ClampMin="1.0", ClampMax="1000.0", Units="deg/s", DisplayName="Gamepad Look Sensitivity", ToolTip="Degrees per second at full stick deflection. A player's saved override takes precedence."))
+	float GamepadLookSensitivity = 180.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Camera|Look", meta=(DisplayName="Invert Mouse X"))
+	bool bInvertMouseLookX = false;
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Camera|Look", meta=(DisplayName="Invert Mouse Y"))
+	bool bInvertMouseLookY = false;
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Camera|Look", meta=(DisplayName="Invert Gamepad X"))
+	bool bInvertGamepadLookX = false;
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Camera|Look", meta=(DisplayName="Invert Gamepad Y"))
+	bool bInvertGamepadLookY = false;
+
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Input|Interaction")
 	TSoftObjectPtr<UInputAction> PrimaryAction;
 

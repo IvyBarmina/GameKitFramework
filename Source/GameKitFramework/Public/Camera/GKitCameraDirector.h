@@ -3,144 +3,128 @@
 #include "CoreMinimal.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Containers/Ticker.h"
+#include "TimerManager.h"
 #include "Camera/GKitCameraTypes.h"
-#include "Camera/GKitCameraConfiguration.h"
 #include "GKitCameraDirector.generated.h"
 
 class ALevelSequenceActor;
 class APawn;
+class UCanvas;
 class UCameraComponent;
-class UEnhancedInputComponent;
-class UInputAction;
-class UGKitInputRouterComponent;
-class UGKitApplicationSubsystem;
-class AGKitTargetCameraActor;
-class AGKitThirdPersonCameraActor;
-class AGKitCameraRigActor;
+class FDebugDisplayInfo;
 class UGKitCameraOperatorComponent;
 class UGKitCameraSyncComponent;
-class USceneComponent;
+class UGKitCinematicCueComponent;
+class UGKitMoveCameraAsyncAction;
+class UMovieSceneBindingOverrides;
 class UMovieSceneSequencePlayer;
-class UGKitUIFlowSubsystem;
-class UGKitPawnCameraSourceComponent;
-struct FInputActionValue;
-struct FGKitPawnCameraContextOverride;
+class USceneComponent;
 
-struct FGKitSpawnedContextRigCacheEntry
-{
-	TWeakObjectPtr<AActor> Rig;
-	double LastUsedSeconds = 0.0;
-	double IdleSinceSeconds = -1.0;
-};
-
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitDirectorCameraComponentChanged, UCameraComponent*, CameraComponent);
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FGKitActiveCameraSourceChanged, AActor*, Source, UCameraComponent*, Camera, UGKitCameraContextDefinition*, Context);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FGKitActiveCameraSourceChanged, AActor*, Source, UCameraComponent*, Camera);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FGKitCameraViewEvent, FGuid, Handle, AActor*, Source, int64, Revision);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FGKitCameraViewInterrupted, FGuid, Handle, int64, Revision);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitCameraShotActivated, FGuid, Handle);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FGKitCameraShotEnded, FGuid, Handle, EGKitCameraShotEndReason, Reason);
 DECLARE_MULTICAST_DELEGATE_OneParam(FGKitCameraPossessionResolved, APawn*);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGKitCinematicSessionStarted, FGuid, SessionHandle);
 
-USTRUCT()
-struct FGKitCameraRequestRecord
-{
-	GENERATED_BODY()
-
-	UPROPERTY(Transient)
-	TObjectPtr<UGKitCameraContextDefinition> Context = nullptr;
-
-	UPROPERTY(Transient)
-	TWeakObjectPtr<AActor> Source;
-};
-
-USTRUCT(BlueprintType)
-struct GAMEKITFRAMEWORK_API FGKitCameraContextRequestParams
-{
-	GENERATED_BODY()
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Camera|Context")
-	TObjectPtr<AActor> ExplicitSource = nullptr;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Camera|Context")
-	TObjectPtr<UCameraComponent> ExplicitCamera = nullptr;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Camera|Context")
-	TObjectPtr<AActor> TargetActor = nullptr;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Camera|Context")
-	TObjectPtr<USceneComponent> TargetComponent = nullptr;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Camera|Context")
-	FName InitialModeOverride = NAME_None;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Camera|Context")
-	bool bOverrideTransition = false;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Camera|Context", meta=(EditCondition="bOverrideTransition"))
-	FViewTargetTransitionParams Transition;
-};
-
-/** Sole local-player owner of camera requests, ViewTarget montage, readiness and camera input routing. */
-UCLASS(Blueprintable)
+/** One local player's camera source arbiter, request stack, and native ViewTarget transitions. Directors do not route Look/Zoom; Input Router resolves the Director's active Operator when explicitly assigned to Active GKit Rig. */
+UCLASS(Blueprintable, meta=(DisplayName="GKit Camera Director", ToolTip="Selects camera sources and blends the single request stack into the actual ViewTarget. It does not route Look or Zoom input."))
 class GAMEKITFRAMEWORK_API AGKitCameraDirector : public APlayerCameraManager
 {
 	GENERATED_BODY()
 
 public:
-	AGKitCameraDirector(const FObjectInitializer& ObjectInitializer);
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera|Director", meta=(DisplayName="Fallback Gameplay Rig Class", ToolTip="Gameplay fallback only: spawned when the possessed Pawn has no usable camera source. The class must contain a Camera Operator and Camera Component. This is not the default for authored shots or temporary cinematic views."))
+	TSubclassOf<AActor> DefaultRigClass;
 
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera", meta=(DisplayName="Configuration", ToolTip="Registry containing the default and requestable Camera Context assets."))
-	TSoftObjectPtr<UGKitCameraConfiguration> CameraConfiguration;
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera|Director", meta=(DisplayName="Default Cinematic Rig Class", ToolTip="Prepared GKit rig spawned when a camera factory, Camera Shot, or implicit temporary view needs a new rig and no explicit Rig Class or Camera Source is supplied. Explicit values take precedence. A temporary-view request may reuse a compatible active Operator; factory and Shot defaults do not depend on the active camera's Anchor. Never replaces Fallback Gameplay Rig Class."))
+	TSubclassOf<AActor> DefaultCinematicRigClass;
 
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera", meta=(DisplayName="Default Blend Time", ClampMin="0.0", Units="s"))
-	float DefaultBlendTime = 0.35f;
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera|Director", meta=(DisplayName="Default Blend Time", ClampMin="0.0", Units="s", ToolTip="ViewTarget blend duration used when a camera request does not specify its own transition. Zero cuts immediately. This affects Director transitions, not the rig's tracking damping."))
+	float DefaultBlendTime = 0.25f;
 
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera", meta=(DisplayName="Blend Function"))
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera|Director", meta=(DisplayName="Default Blend Function", ToolTip="ViewTarget easing used when a camera request does not specify its own transition function. It changes the blend curve, not camera evaluation."))
 	TEnumAsByte<EViewTargetBlendFunction> DefaultBlendFunction = VTBlend_Cubic;
 
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera", meta=(DisplayName="Blend Exponent", ClampMin="0.0"))
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera|Director", meta=(DisplayName="Default Blend Exponent", ClampMin="0.0", ToolTip="ViewTarget blend exponent for compatible functions when a request does not specify one. It does not affect DampedTrack, Aim, or Composer response."))
 	float DefaultBlendExponent = 2.0f;
 
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera", meta=(DisplayName="Lock Outgoing"))
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera|Director", meta=(DisplayName="Lock Default Outgoing View", ToolTip="Copy and hold the outgoing POV when a request uses Director default transition settings. This does not freeze the camera rig or its target; it only fixes the blend's outgoing view."))
 	bool bDefaultLockOutgoing = false;
 
-	bool SetSceneCamera(UCameraComponent* Camera);
-	bool SetSceneCameraWithTransition(UCameraComponent* Camera, const FViewTargetTransitionParams& Transition);
-	bool FollowActor(AActor* TargetActor, const FViewTargetTransitionParams& Transition);
-	bool SetOrbitCamera(AActor* TargetActor, AGKitTargetCameraActor* AuthoredCamera = nullptr);
-	bool SetOrbitCameraWithTransition(AActor* TargetActor, AGKitTargetCameraActor* AuthoredCamera, const FViewTargetTransitionParams& Transition);
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="GKit Camera|Debug", meta=(DisplayName="Draw Director", ToolTip="When ShowDebug Camera is active, draw Director source, actual ViewTarget, external takeover, stack, and transition state. This does not draw or alter camera behavior."))
+	bool bDrawDirectorDebug = false;
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Requests")
-	bool RequestCameraRig(TSubclassOf<AGKitTargetCameraActor> CameraRigClass, AActor* TargetActor, const FViewTargetTransitionParams& Transition);
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(AutoCreateRefTerm="Activation,Transition"))
+	FGuid UseCamera(AActor* Source, UCameraComponent* Camera, const FGKitCameraActivation& Activation, const FGKitCameraTransition& Transition);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Requests")
-	bool ActivateThirdPersonCamera(TSubclassOf<AGKitThirdPersonCameraActor> ThirdPersonRigClass, AActor* TargetActor,
-		const FViewTargetTransitionParams& Transition, USceneComponent* TargetPivotComponent = nullptr);
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(AutoCreateRefTerm="Activation,Transition", DisplayName="Create & Activate Camera Rig", ToolTip="Spawn the selected Rig Class (or Default Cinematic Rig Class when omitted) at the possessed Pawn's world location, or world origin without a Pawn, using identity world rotation. Initialize the Operator from the current Pawn/Controller and the rig's authored Anchor and Initial Camera Orientation, apply Activation, and submit an active Director request. The Anchor and continuous Camera Orientation Source may subsequently move or rotate the camera. Transition may change ViewTarget; this does not use Fallback Gameplay Rig Class."))
+	FGuid CreateCamera(TSubclassOf<AActor> RigClass, const FGKitCameraActivation& Activation, const FGKitCameraTransition& Transition);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Requests")
-	bool SwitchThirdPersonPerspective(bool bThirdPerson, TSubclassOf<AGKitTargetCameraActor> ThirdPersonRigClass,
-		UCameraComponent* FirstPersonCamera, const FViewTargetTransitionParams& Transition);
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(DisplayName="Spawn Simple Camera (Inactive)", ToolTip="Spawn a Simple CameraActor at this absolute world camera transform. Returns an inactive Camera Handle and does not change ViewTarget; call Blend To Camera to activate it."))
+	FGuid CreateCameraAtTransform(FTransform WorldCameraTransform);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Requests")
-	bool RequestCameraActor(AActor* CameraActor, const FViewTargetTransitionParams& Transition);
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(DisplayName="Spawn Camera Rig (Inactive)", ToolTip="Spawn the explicit Rig Class, or Default Cinematic Rig Class when omitted, at Initial Transform. Returns an inactive Camera Handle and does not change ViewTarget; call Blend To Camera to activate it. Never uses Fallback Gameplay Rig Class."))
+	FGuid CreateCameraFromRig(TSubclassOf<AActor> RigClass, FTransform InitialTransform);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Context")
-	FGuid RequestCameraContext(UGKitCameraContextDefinition* Context, const FGKitCameraContextRequestParams& Params);
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(DisplayName="Spawn Default Cinematic Rig (Inactive)", ToolTip="Spawn Default Cinematic Rig Class at Initial Transform and return an inactive Camera Handle. This does not change ViewTarget; call Blend To Camera to activate it."))
+	FGuid CreateDefaultCinematicCamera(FTransform InitialTransform);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Context")
-	bool ReleaseCameraRequest(FGuid Handle);
-	bool ReleaseCameraRequestWithTransition(FGuid Handle, const FViewTargetTransitionParams& Transition);
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(AutoCreateRefTerm="Transition", DisplayName="Blend To Camera", ToolTip="Activate or re-activate a previously spawned inactive Camera Handle on the existing request stack, using this ViewTarget transition. Does not spawn a camera."))
+	bool BlendToCamera(FGuid CameraHandle, const FGKitCameraTransition& Transition);
 
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Context")
-	UGKitCameraContextDefinition* GetActiveCameraContext() const { return ActiveContext.Get(); }
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(AutoCreateRefTerm="Target", ToolTip="Set or clear the Anchor on the specific created rig represented by Camera Handle. A simple CameraActor has no Anchor."))
+	bool SetCameraAnchor(FGuid CameraHandle, const FGKitCameraTarget& Target, bool bSnap = false);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Operator")
-	bool SetActiveCameraMode(FName ModeId, float BlendSeconds = 0.35f);
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(AutoCreateRefTerm="Target", ToolTip="Set the Aim Target on the specific created rig. For a simple CameraActor, this directly points at the target's current world position; call again to update it."))
+	bool SetCameraAimTarget(FGuid CameraHandle, const FGKitCameraTarget& Target, bool bSnap = false);
 
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Operator")
-	FName GetActiveCameraMode() const;
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(ToolTip="Set screen-space composition for the specific created rig. A simple CameraActor has no Composer."))
+	bool SetCameraScreenPosition(FGuid CameraHandle, FVector2D NormalizedUV);
+
+	UFUNCTION(BlueprintPure, Category="GKit|Camera|Create")
+	AActor* GetCreatedCameraSource(FGuid CameraHandle) const;
+
+	UFUNCTION(BlueprintPure, Category="GKit|Camera|Create")
+	UCameraComponent* GetCreatedCameraComponent(FGuid CameraHandle) const;
+
+	UFUNCTION(BlueprintPure, Category="GKit|Camera|Create")
+	UGKitCameraOperatorComponent* GetCreatedCameraOperator(FGuid CameraHandle) const;
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(ToolTip="Set an absolute world transform on a created Simple Camera. Use Move Rig Anchor To Transform for an authored GKit rig."))
+	bool SetSimpleCameraWorldTransform(FGuid CameraHandle, FTransform WorldTransform);
+
+	/** A null Pawn resolves to the currently possessed Pawn and follows future possession changes. */
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(AutoCreateRefTerm="Activation,Transition"))
+	FGuid RequestPawnView(APawn* Pawn, const FGKitCameraActivation& Activation, const FGKitCameraTransition& Transition);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(AutoCreateRefTerm="Transition"))
+	FGuid RequestTemporaryViewToTarget(UObject* Target, const FGKitCameraTransition& Transition);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(AutoCreateRefTerm="Transition"))
+	FGuid RequestTemporaryViewToTransform(FTransform WorldTransform, const FGKitCameraTransition& Transition);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(AutoCreateRefTerm="Transition"))
+	bool ReleaseCamera(FGuid Handle, const FGKitCameraTransition& Transition, EGKitCameraReturnMode ReturnMode = EGKitCameraReturnMode::Resume);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Shot", meta=(AutoCreateRefTerm="Options"))
+	FGuid PlayCameraShot(const FGKitCameraShotOptions& Options);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Shot")
+	bool StopCameraShot(FGuid Handle);
+
+	UFUNCTION(BlueprintPure, Category="GKit|Camera|Request")
+	bool IsCameraRequestRegistered(FGuid Handle) const;
+
+	UFUNCTION(BlueprintPure, Category="GKit|Camera|Request")
+	bool IsCameraTransitionComplete(FGuid Handle) const;
+
+	void RegisterCameraMove(FGuid CameraHandle, UGKitMoveCameraAsyncAction* MoveAction);
+	void UnregisterCameraMove(FGuid CameraHandle, UGKitMoveCameraAsyncAction* MoveAction);
 
 	UFUNCTION(BlueprintPure, Category="GKit|Camera")
-	EGKitCameraMode GetCurrentCameraMode() const { return CameraViewMode; }
-
-	UFUNCTION(BlueprintPure, Category="GKit|Camera")
-	AActor* GetCurrentCameraTarget() const;
+	UGKitCameraOperatorComponent* GetActiveOperator() const;
 
 	UFUNCTION(BlueprintPure, Category="GKit|Camera")
 	AActor* GetActiveCameraSource() const;
@@ -149,271 +133,263 @@ public:
 	UCameraComponent* GetActiveCameraComponent() const;
 
 	UFUNCTION(BlueprintPure, Category="GKit|Camera")
-	bool GetPlayerViewpoint(FVector& Location, FRotator& Rotation) const;
+	bool GetFinalPlayerViewpoint(FVector& Location, FRotator& Rotation) const;
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Control")
-	void SetCameraControlPolicy(EGKitCameraControlPolicy Policy);
+	/** Logical orientation of the current GKit rig, separate from ControlRotation and rendered/blended POV. */
+	bool GetCameraLookRotation(FRotator& OutRotation) const;
+	/** Final rendered rotation from PlayerCameraManager's cache, including blends and Sequencer cuts. */
+	FRotator GetCameraViewRotation() const;
 
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Control")
-	EGKitCameraControlPolicy GetCameraControlPolicy() const { return CameraControlPolicy; }
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Control")
-	bool HasActiveCameraControlPolicy() const { return bCameraControlPolicyActive; }
-	FRotator GetCameraControlViewRotation() const;
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Control")
-	bool GetActivePawnRotationPolicy(FGKitCameraPawnRotationPolicy& Policy) const;
-	float GetActivePawnRotationInterpolationSpeed() const;
+	UFUNCTION(BlueprintPure, Category="GKit|Camera")
+	bool IsCameraReady() const;
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Control")
-	bool SetThirdPersonStance(EGKitThirdPersonStance Stance, float BlendSpeed = -1.0f);
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Target", meta=(DisplayName="Set Active Anchor Target", ToolTip="Change the active rig's follow/position target without replacing its camera request."))
+	bool SetActiveCameraAnchor(const FGKitCameraTarget& Target, bool bSnap = false);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Operator")
-	bool SetActiveCameraProfile(FName ProfileId, float BlendTime = 0.35f);
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Target", meta=(DisplayName="Set Active Aim Target", ToolTip="Change the separate point the active rig looks toward or frames on screen. This does not move the rig anchor."))
+	bool SetActiveCameraAimTarget(const FGKitCameraTarget& Target, bool bSnap = false);
 
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Operator")
-	FName GetActiveCameraProfile() const;
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Composition", meta=(ToolTip="Set the normalized viewport position that the active Constraints Composer should keep its Aim Target near."))
+	bool SetActiveScreenPosition(FVector2D NormalizedUV);
 
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Control")
-	bool GetCameraRelativeMovementBasis(FVector& Forward, FVector& Right) const;
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Source")
+	bool RegisterCameraSource(AActor* Source, UCameraComponent* Camera = nullptr);
 
-	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Control")
-	FGKitCameraControlPolicyChanged OnCameraControlPolicyChanged;
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Source")
+	bool UnregisterCameraSource(AActor* Source);
 
-	UPROPERTY(BlueprintAssignable, Category="GKit|Camera")
-	FGKitDirectorCameraComponentChanged OnActiveCameraComponentChanged;
+	UFUNCTION(BlueprintPure, Category="GKit|Camera|Source")
+	bool IsCameraSourceRegistered(AActor* Source) const;
+
+	/** External owners may nest takeovers. End must use the token returned by Begin. */
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|External")
+	int64 BeginExternalCameraControl();
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|External")
+	bool EndExternalCameraControl(int64 Token, EGKitCameraReturnMode ReturnMode = EGKitCameraReturnMode::Resume);
+
+	UFUNCTION(BlueprintPure, Category="GKit|Camera|External")
+	bool IsExternalCameraControlActive() const { return ExternalTokens.Num() > 0; }
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic")
+	FGuid PlayCinematicCue(UGKitCinematicCueComponent* Cue);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic", meta=(AutoCreateRefTerm="Options", ToolTip="Start a Level Sequence using the Director's single cinematic session. Camera Cuts own ViewTarget; entry is a Cut, and Exit Transition returns to the underlying GKit request."))
+	FGuid PlayCinematic(const FGKitCinematicOptions& Options);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic")
+	bool StopCinematic(FGuid SessionHandle);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic")
+	bool SkipCinematic(FGuid SessionHandle);
+
+	UFUNCTION(BlueprintPure, Category="GKit|Camera|Alignment")
+	AController* GetOwningController() const;
 
 	UPROPERTY(BlueprintAssignable, Category="GKit|Camera")
 	FGKitActiveCameraSourceChanged OnActiveCameraSourceChanged;
-	/** Native notification after a pending Possession transition is confirmed; same-Pawn restarts do not broadcast. */
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Camera")
+	FGKitCameraViewEvent OnTransitionStarted;
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Camera")
+	FGKitCameraViewEvent OnTransitionCompleted;
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Camera")
+	FGKitCameraViewInterrupted OnTransitionInterrupted;
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Cinematic", meta=(ToolTip="Broadcast after SequencePlayer.Play returns, only while the same session remains active."))
+	FGKitCinematicSessionStarted OnCinematicStarted;
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Cinematic", meta=(ToolTip="Direct PlayCinematic commit event. Cue sessions report their single commit through CinematicCueComponent::OnCommitGameplayOutcome."))
+	FGKitCinematicSessionEnded OnCinematicCommitGameplayOutcome;
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Cinematic", meta=(ToolTip="Broadcast after the old Sequence state, binding overrides, input policy and camera token are cleaned."))
+	FGKitCinematicSessionEnded OnCinematicEnded;
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Shot", meta=(ToolTip="Broadcast once after this shot becomes the top GKit request, its entry transition is complete, and it is the active ViewTarget."))
+	FGKitCameraShotActivated OnCameraShotActivated;
+
+	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Shot", meta=(ToolTip="Broadcast once after this shot's request and its owned input policy have been cleaned up. Completed means visible HoldDuration elapsed; Stopped is explicit; Interrupted means a required source became invalid."))
+	FGKitCameraShotEnded OnCameraShotEnded;
+
 	FGKitCameraPossessionResolved OnCameraPossessionResolved;
-
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera")
-	bool SnapCameraToTarget(const FViewTargetTransitionParams& Transition);
-
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Orbit")
-	void AddOrbitInput(FVector2D Axis);
-
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Orbit")
-	void AddCameraZoomInput(float Axis);
-
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Readiness")
-	bool IsCameraReady() const;
-
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Readiness")
-	bool IsCameraTransitionComplete() const;
-
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Readiness")
-	FString GetCameraReadinessDiagnostic() const;
-
-	bool MoveCameraRigToActor(AActor* TargetActor, float ZoomDistance, const FViewTargetTransitionParams& Transition,
-		const FGKitTemporaryCameraPolicy& Policy, FGuid& OutTemporaryCameraGuid);
-	bool MoveCameraRigToLocation(FVector WorldLocation, float ZoomDistance, const FViewTargetTransitionParams& Transition,
-		const FGKitTemporaryCameraPolicy& Policy, FGuid& OutTemporaryCameraGuid);
-	bool RestoreCameraTarget(FGuid TemporaryCameraGuid, const FViewTargetTransitionParams& Transition);
-	bool PlayCinematic(ALevelSequenceActor* SequenceActor, const FGKitCinematicInputPolicy& InputPolicy);
-	bool StopCinematic();
-	bool SkipCinematic();
-
-	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Cinematic")
-	FGKitCinematicEnded OnCinematicEnded;
-
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Manager")
-	void ApplyViewTarget(AActor* Source, int64 Revision, const FViewTargetTransitionParams& Transition);
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Manager")
-	bool RegisterCameraSource(AActor* SourceActor, UCameraComponent* CameraComponent = nullptr);
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Manager")
-	bool UnregisterCameraSource(AActor* SourceActor);
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Manager")
-	bool IsCameraSourceRegistered(AActor* SourceActor) const;
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Manager")
-	void BeginExternalCameraControl(int64 Revision);
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Manager")
-	void InvalidateViewTarget(int64 Revision);
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Manager")
-	bool IsCameraViewReady(int64 Revision) const;
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Manager")
-	bool IsCameraRevisionTransitionComplete(int64 Revision) const;
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Manager")
-	bool IsExternalCameraControlActive() const { return bExternalCameraControl; }
-	UFUNCTION(BlueprintPure, Category="GKit|Camera|Manager")
-	FString GetReadinessDiagnostic(int64 Revision) const;
 
 protected:
 	virtual void InitializeFor(APlayerController* PC) override;
 	virtual void BeginPlay() override;
 	virtual void DoUpdateCamera(float DeltaTime) override;
+	virtual void DisplayDebug(UCanvas* Canvas, const FDebugDisplayInfo& DebugDisplay, float& YL, float& YPos) override;
 	virtual void UpdateViewTarget(FTViewTarget& OutVT, float DeltaTime) override;
-	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
-	TMap<TWeakObjectPtr<AActor>, TWeakObjectPtr<UCameraComponent>> RegisteredCameraSources;
-	TWeakObjectPtr<AActor> ExpectedViewTarget;
-	bool bWarnedAutoManageActiveCameraTarget = false;
-	int64 ExpectedRevision = INDEX_NONE;
-	int64 EvaluatedRevision = INDEX_NONE;
-	bool bExternalCameraControl = false;
-	bool bHasValidPOV = false;
+	struct FRuntimeTarget
+	{
+		bool bSet = false;
+		TWeakObjectPtr<AActor> Actor;
+		TWeakObjectPtr<USceneComponent> Component;
+		FName Socket = NAME_None;
+		bool bWorld = false;
+		FTransform WorldTransform = FTransform::Identity;
+	};
 
-	TWeakObjectPtr<UGKitInputRouterComponent> InputRouter;
-	TWeakObjectPtr<UGKitApplicationSubsystem> ApplicationSubsystem;
-	TWeakObjectPtr<UGKitUIFlowSubsystem> UIFlow;
-	TWeakObjectPtr<APawn> FollowPawn;
-	TWeakObjectPtr<AActor> CameraViewTarget;
-	TWeakObjectPtr<AActor> ActiveContextSource;
-	TWeakObjectPtr<AActor> AppliedViewTarget;
-	TWeakObjectPtr<UCameraComponent> AppliedCameraComponent;
-	TWeakObjectPtr<UCameraComponent> SceneCameraSource;
-	bool bSceneCameraFromPossessedPawn = false;
-	TWeakObjectPtr<AActor> FocusViewTarget;
-	TWeakObjectPtr<ALevelSequenceActor> ActiveCinematicActor;
-	TWeakObjectPtr<UMovieSceneSequencePlayer> ActiveCinematicPlayer;
+	struct FRuntimeCameraState
+	{
+		FRuntimeTarget Anchor;
+		FRuntimeTarget Focus;
+	};
 
-	UPROPERTY(Transient) TObjectPtr<AGKitTargetCameraActor> FollowCamera = nullptr;
-	UPROPERTY(Transient) TObjectPtr<AGKitTargetCameraActor> OrbitCamera = nullptr;
-	UPROPERTY(Transient) TObjectPtr<AGKitTargetCameraActor> RuntimeOrbitCamera = nullptr;
-	UPROPERTY(Transient) TObjectPtr<AGKitTargetCameraActor> FocusCamera = nullptr;
-	UPROPERTY(Transient) TObjectPtr<AGKitTargetCameraActor> RetiringFocusCamera = nullptr;
-	UPROPERTY(Transient) TObjectPtr<AGKitTargetCameraActor> CustomRigCamera = nullptr;
-	UPROPERTY(Transient) TArray<TObjectPtr<AGKitTargetCameraActor>> RetiringCustomRigCameras;
-	UPROPERTY(Transient) TArray<TObjectPtr<AActor>> RetiringContextRigs;
-	UPROPERTY(Transient) TObjectPtr<AGKitThirdPersonCameraActor> ThirdPersonCamera = nullptr;
+	struct FRuntimeActivation
+	{
+		EGKitCameraTargetAction AnchorAction = EGKitCameraTargetAction::Keep;
+		FRuntimeTarget Anchor;
+		EGKitCameraTargetAction FocusAction = EGKitCameraTargetAction::Keep;
+		FRuntimeTarget Focus;
+	};
 
-	TWeakObjectPtr<UEnhancedInputComponent> BoundInputComponent;
-	TWeakObjectPtr<UInputAction> BoundLookAction;
-	TWeakObjectPtr<UInputAction> BoundZoomAction;
-	TWeakObjectPtr<UInputAction> BoundCinematicSkipAction;
-	uint32 LookBindingHandle = 0;
-	uint32 ZoomBindingHandle = 0;
-	uint32 CinematicSkipBindingHandle = 0;
-	bool bHasLookBinding = false;
-	bool bHasZoomBinding = false;
-	bool bHasCinematicSkipBinding = false;
-	bool bLogNextLookInput = false;
-	bool bLogNextZoomInput = false;
-	bool bPossessionReconcilePending = false;
-	FTSTicker::FDelegateHandle PendingPossessionTickerHandle;
-	EGKitCameraControlPolicy CameraControlPolicy = EGKitCameraControlPolicy::FreeLook;
-	EGKitCameraMode CameraViewMode = EGKitCameraMode::None;
-	int64 CameraRequestRevision = 0;
-	FGuid ActiveFocusHandle;
-	FGuid FocusPolicyOwner;
-	FGuid CinematicPolicyOwner;
-	FGuid HandoffPolicyOwner;
-	FGKitTemporaryCameraPolicy FocusPresentationPolicy;
-	FGKitCinematicInputPolicy CinematicPolicy;
-	EGKitCinematicEndReason PendingCinematicEndReason = EGKitCinematicEndReason::Cancelled;
-	bool bFocusHandoffPending = false;
-	bool bCinematicActive = false;
-	bool bCinematicHandoffPending = false;
-	bool bCinematicEndAwaitingHandoff = false;
-	bool bBaseCameraHandoffPending = false;
-	bool bCameraReadinessRequested = false;
-	bool bOwnsHiddenGameplayHUD = false;
-	TWeakObjectPtr<UWorld> CameraReadinessWorld;
+	struct FCameraRequest
+	{
+		FGuid Handle;
+		TWeakObjectPtr<AActor> Source;
+		TWeakObjectPtr<UCameraComponent> Camera;
+		TWeakObjectPtr<APawn> ExplicitPawn;
+		FRuntimeActivation Activation;
+		FRuntimeCameraState EffectiveState;
+		FGKitCameraOperatorRuntimeState OperatorState;
+		FViewTargetTransitionParams Transition;
+		bool bCurrentPawn = false;
+		bool bUseOperator = true;
+		bool bUseCalcCamera = false;
+	};
+
+	struct FCameraShotState
+	{
+		FGuid Handle;
+		FGKitCameraTransition ExitTransition;
+		EGKitCameraReturnMode ReturnMode = EGKitCameraReturnMode::Resume;
+		double RemainingHoldSeconds = 0.0;
+		bool bHoldUntilReleased = false;
+		bool bActivated = false;
+	};
+
+	struct FCreatedCameraResource
+	{
+		TWeakObjectPtr<AActor> Source;
+		TWeakObjectPtr<UCameraComponent> Camera;
+		TWeakObjectPtr<UGKitCameraOperatorComponent> Operator;
+		FGuid RequestHandle;
+		bool bReleaseRequested = false;
+	};
+
 	UPROPERTY(Transient)
-	TObjectPtr<UGKitCameraContextDefinition> ActiveContext = nullptr;
+	TArray<TObjectPtr<AActor>> OwnedRigs;
 	UPROPERTY(Transient)
-	TMap<FGuid, FGKitCameraRequestRecord> CameraRequestSources;
-	TMap<FGuid, TWeakObjectPtr<AActor>> CameraRequestTargets;
-	TMap<FGuid, EGKitCameraMode> CameraRequestModes;
-	TMap<FGuid, FName> CameraRequestOperatorModes;
-	TArray<FGuid> CameraRequestOrder;
-	TMap<FString, FGKitSpawnedContextRigCacheEntry> SpawnedContextRigs;
-	/** Base camera is resolved from the current Pawn independently of temporary Context requests. */
-	TWeakObjectPtr<APawn> BaseCameraPawn;
-	TWeakObjectPtr<AActor> BaseCameraSource;
-	TWeakObjectPtr<AActor> BaseCameraOwnedSource;
-	TWeakObjectPtr<UCameraComponent> BaseCameraComponent;
-	TWeakObjectPtr<AActor> BaseCameraTarget;
-	EGKitCameraMode BaseCameraMode = EGKitCameraMode::None;
+	TObjectPtr<ALevelSequenceActor> OwnedSequenceActor = nullptr;
 	UPROPERTY(Transient)
-	TObjectPtr<UGKitCameraContextDefinition> BaseCameraContext = nullptr;
-	FName BaseCameraOperatorMode = NAME_None;
-	EGKitCameraControlPolicy BaseCameraControlPolicy = EGKitCameraControlPolicy::FreeLook;
-	bool bBaseCameraControlPolicyActive = false;
-	bool bBaseCameraResolved = false;
-	TWeakObjectPtr<UGKitCameraSyncComponent> ActiveCameraSync;
-	TWeakObjectPtr<APawn> CameraSyncPawn;
-	TWeakObjectPtr<APawn> RestartObservedPawn;
-	TWeakObjectPtr<APawn> PendingReleasedPawn;
-	TWeakObjectPtr<AActor> PendingCameraSource;
-	TWeakObjectPtr<APlayerController> PendingPossessionController;
-	bool bPendingCameraSourceTrackedPawn = false;
-	TWeakObjectPtr<AActor> LastBroadcastSource;
-	TWeakObjectPtr<UCameraComponent> LastBroadcastCamera;
-	TWeakObjectPtr<UGKitCameraContextDefinition> LastBroadcastContext;
-	bool bCameraControlPolicyActive = false;
-	double NextRuntimeRigCachePruneSeconds = 0.0;
+	TObjectPtr<UMovieSceneBindingOverrides> SavedSequenceBindingOverrides = nullptr;
+	UPROPERTY(Transient)
+	TObjectPtr<UMovieSceneBindingOverrides> TemporarySequenceBindingOverrides = nullptr;
 
-	float MouseLookDegreesPerInputUnit = 0.12f;
-	float GamepadLookDegreesPerSecond = 180.0f;
-	bool bRequireCameraForGameplayReadiness = true;
+	TMap<FGuid, FCameraRequest> Requests;
+	TMap<FGuid, FCreatedCameraResource> CreatedCameraResources;
+	TMap<FGuid, TWeakObjectPtr<UGKitMoveCameraAsyncAction>> ActiveCameraMoves;
+	TMap<FGuid, FCameraShotState> CameraShots;
+	TArray<FGuid> RequestOrder;
+	TArray<TPair<FGuid, EGKitCameraShotEndReason>> PendingCameraShotEndEvents;
+	TMap<TWeakObjectPtr<AActor>, TWeakObjectPtr<UCameraComponent>> RegisteredSources;
+	mutable TMap<TWeakObjectPtr<AActor>, TWeakObjectPtr<UGKitCameraOperatorComponent>> Operators;
+	mutable TMap<TWeakObjectPtr<AActor>, uint64> OperatorReconstructionGraceFrames;
+	TSet<TWeakObjectPtr<UGKitCameraOperatorComponent>> DirectorEvaluatedOperators;
+	TWeakObjectPtr<AActor> ActiveSource;
+	TWeakObjectPtr<UCameraComponent> ActiveCamera;
+	TWeakObjectPtr<AActor> LockedOutgoingSource;
+	FMinimalViewInfo LockedOutgoingPOV;
+	FCameraRequest BaseCamera;
+	TWeakObjectPtr<APawn> BasePawn;
+	TWeakObjectPtr<APawn> PossessedPawn;
+	TWeakObjectPtr<UGKitCameraSyncComponent> PossessedSync;
+	TWeakObjectPtr<ALevelSequenceActor> SequenceActor;
+	TWeakObjectPtr<UMovieSceneSequencePlayer> SequencePlayer;
+	TWeakObjectPtr<UGKitCinematicCueComponent> ActiveCinematicCue;
+	TSet<int64> ExternalTokens;
+	TSet<TWeakObjectPtr<AActor>> ObservedActors;
+	FTSTicker::FDelegateHandle PossessionTicker;
+	FTimerHandle SequenceStopFallbackTimer;
+	FGuid ActiveHandle;
+	FGuid ActiveCinematicSessionHandle;
+	FGuid TransitionHandle;
+	int64 NextExternalToken = 0;
+	int64 SequenceExternalToken = 0;
+	int64 TransitionRevision = 0;
+	EGKitCinematicEndReason SequenceEndReason = EGKitCinematicEndReason::Finished;
+	EGKitCameraReturnMode SequenceReturnMode = EGKitCameraReturnMode::Resume;
+	FGKitCameraTransition SequenceExitTransition;
+	bool bOwnsSequenceActor = false;
+	bool bHasSavedSequenceBindingOverrides = false;
+	bool bCinematicAllowSkip = false;
+	bool bCinematicCommitGameplayOutcome = false;
+	bool bCinematicStopRequested = false;
+	bool bCinematicPlayCallInProgress = false;
+	bool bCinematicStoppedDuringPlayCall = false;
+	bool bPendingPossession = false;
+	bool bTransitionPending = false;
+	bool bHasPOV = false;
+	bool bHasLockedOutgoingPOV = false;
+	bool bEnding = false;
+	bool bCinematicEnding = false;
+	bool bResolvingView = false;
+	bool bResolveViewAgain = false;
+	bool bHasDeferredViewTransition = false;
+	FViewTargetTransitionParams DeferredViewTransition;
+	bool bBroadcastingShotEndEvents = false;
+	bool bDeferringShotEndEvents = false;
+	EGKitCameraReturnMode PendingReturnMode = EGKitCameraReturnMode::Resume;
+	bool bReturningToPreviousRequest = false;
 
-	APlayerController* GetOwningLocalController() const;
-	bool ApplyCameraViewRequest(const FViewTargetTransitionParams* TransitionOverride = nullptr);
-	bool EnsureFollowCamera(AActor* TargetActor, bool bUseActiveContext = true);
-	void RetireCustomRigIfReplaced(AActor* NewSource);
-	AGKitTargetCameraActor* GetActiveTargetCamera() const;
-	bool CreateTemporaryCameraView(AActor* TargetActor, const FVector* WorldLocation, float ZoomDistance,
-		const FViewTargetTransitionParams& Transition, const FGKitTemporaryCameraPolicy& Policy, FGuid& OutGuid);
-	void ReleaseTemporaryCameraTarget(bool bHoldPolicyUntilHandoff);
-	void ApplyPresentationPolicy(const FGuid& PolicyOwner, bool bBlockGameplayInput, bool bBlockUIInput, bool bHideHUD);
-	void ClearPresentationPolicy(const FGuid& PolicyOwner, bool bHideHUD);
-	void SyncEnhancedInputBindings();
-	void RemoveEnhancedInputBindings();
-	void SelectStartupCamera(APawn* Pawn, bool bAllowDuringPossessionFollowingRequest = false);
-	bool ResolveBaseCamera(APawn* Pawn, bool bAllowLegacyFollowFallback);
-	bool ActivateBaseCamera(const FViewTargetTransitionParams& Transition);
-	void CaptureCurrentViewAsBaseCamera();
-	void ClearBaseCamera();
-	bool HasActiveTemporaryCameraRequest() const;
-	bool IsBaseCameraActivationBlocked() const;
-	bool ApplySafeCameraFallback(const FViewTargetTransitionParams& Transition);
-	void BroadcastCameraControlPolicy();
-	void ApplyControlRotationSync(EGKitCameraControlRotationSyncPolicy Policy, const FRotator& LogicalLookRotation);
-	void SynchronizeControlRotationFromOperator(const UGKitCameraOperatorComponent* Operator);
-	void ApplyLookInputToControlRotation(APlayerController* Controller, FVector2D Axis, bool bMouseDelta, float DeltaSeconds);
-	bool InitializeCameraContext(UGKitCameraContextDefinition* Context, const FGKitCameraContextRequestParams& Params,
-		const FViewTargetTransitionParams* TransitionOverride, AActor*& OutSource, UCameraComponent*& OutCamera,
-		AActor*& OutOwnedRig);
-	UGKitCameraContextDefinition* FindContext(UGKitCameraContextDefinition* Context, bool& bOutAmbiguous) const;
-	const FGKitPawnCameraContextOverride* FindPawnContextOverride(UGKitCameraContextDefinition* Context, bool& bOutAmbiguous) const;
-	void SyncCameraSync(APawn* Pawn);
-	void BindPossessedPawnRestart(APawn* Pawn);
-	void SchedulePendingPossessionReconciliation();
-	void ClearPendingPossessionReconciliation();
-	void ReconcilePendingPossessionChange(bool bControllerTearingDown = false, APawn* DestroyedPawn = nullptr);
-	void HandleConfirmedPossessionLoss(APawn* ReleasedPawn, AActor* PendingSource,
-		bool bPendingSourceTrackedPawn, bool bControllerTearingDown, bool bReleasedPawnDestroyed);
-	void ApplyPossessedPawnChange(APawn* NewPawn);
-	bool HandlePendingPossessionTicker(float DeltaTime);
-	void RefreshActiveCameraEvents(UGKitCameraContextDefinition* Context);
-	bool ApplyContextSelection(UGKitCameraContextDefinition* Context, AActor* Source, UCameraComponent* Camera,
-		const FViewTargetTransitionParams& Transition, bool bApplyMode, FName ModeId);
-	bool IsContextRigCached(const AActor* Rig) const;
-	bool IsContextRigInUse(const AActor* Rig) const;
-	void PruneSpawnedContextRigCache();
-	void RetireActiveContextRigIfNeeded(AActor* NewSource);
-	void RetireReleasedContextRigIfNeeded(AActor* ReleasedSource);
-	bool ActivateCameraRequest(FGuid Handle, const FViewTargetTransitionParams& Transition);
-	bool RestoreBaseCameraRequest(const FViewTargetTransitionParams& Transition);
-	void PrepareCameraActor(AActor* Actor, float DeltaTime);
-	void UpdateCameraRuntime(float DeltaTime);
-	FViewTargetTransitionParams GetDefaultViewTransition() const;
-
-	UFUNCTION() void HandlePossessedPawnChanged(APawn* OldPawn, APawn* NewPawn);
-	UFUNCTION() void HandlePossessedPawnRestarted(APawn* Pawn);
-	UFUNCTION() void HandlePendingPossessionControllerEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
-	UFUNCTION() void HandleWorldReadinessRequested(UWorld* World);
-	UFUNCTION() void HandleTargetEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
-	UFUNCTION() void HandleBaseCameraTargetEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
-	UFUNCTION() void HandleCameraSourceEndPlay(AActor* Actor, EEndPlayReason::Type EndPlayReason);
-	UFUNCTION() void HandleCinematicFinished();
-	UFUNCTION() void HandleCinematicStopped();
-	UFUNCTION() void HandleCinematicActorDestroyed(AActor* DestroyedActor);
-	void FinishCinematicHandoff(bool bCameraReady);
-	void CleanupRetiringFocusCamera();
-	void HandleLookAction(const FInputActionValue& Value);
-	void HandleLookInput(FVector2D Axis);
-	void HandleZoomAction(const FInputActionValue& Value);
-	void HandleCinematicSkipAction(const FInputActionValue& Value);
+	APlayerController* LocalController() const;
+	UGKitCameraOperatorComponent* FindOperator(AActor* Source) const;
+	bool IsOperatorReconstructionPending(AActor* Source) const;
+	bool TryRestoreBaseCameraFromGameplayFallback();
+	UGKitCameraSyncComponent* FindSync(APawn* Pawn) const;
+	bool ResolveCamera(AActor* Source, UCameraComponent* ExplicitCamera, UCameraComponent*& OutCamera);
+	FGuid SubmitRequest(FCameraRequest Request);
+	bool ResolveBaseCamera(FCameraRequest& OutBase);
+	bool ResolveTopCamera(FCameraRequest& OutRequest);
+	bool ApplyRequest(const FCameraRequest& Request);
+	bool PrepareRuntimeState(UGKitCameraOperatorComponent* Operator, const FRuntimeCameraState& Base,
+		const FRuntimeActivation& Activation, FRuntimeCameraState& OutState) const;
+	FRuntimeCameraState CaptureRuntimeState(const UGKitCameraOperatorComponent* Operator) const;
+	static FRuntimeActivation ToRuntimeActivation(const FGKitCameraActivation& Activation);
+	bool ApplyRuntimeState(UGKitCameraOperatorComponent* Operator, const FRuntimeCameraState& State, bool bSnap);
+	static FRuntimeTarget ToRuntimeTarget(const FGKitCameraTarget& Target);
+	static FGKitCameraTarget ToBlueprintTarget(const FRuntimeTarget& Target);
+	void ResolveView(const FViewTargetTransitionParams* TransitionOverride = nullptr);
+	bool FinalizeCameraRequest(FGuid Handle, EGKitCameraShotEndReason Reason,
+		const FGKitCameraTransition* TransitionOverride, EGKitCameraReturnMode ReturnMode, bool bResolveViewAfter);
+	void FlushCameraShotEndEvents();
+	void UpdatePossession();
+	void BindPawn(APawn* Pawn);
+	void CancelPossessionCheck();
+	bool CompletePendingPossession(float DeltaTime);
+	void UpdateCameraSync();
+	void RefreshOperatorEvaluationOwnership();
+	void PruneOwnedRigs();
+	void RefreshObservedActors();
+	bool IsRigInUse(AActor* Actor) const;
+	FViewTargetTransitionParams DefaultTransition() const;
+	UFUNCTION() void HandlePossessionChanged(APawn* OldPawn, APawn* NewPawn);
+	UFUNCTION() void HandleSourceEndPlay(AActor* Actor, EEndPlayReason::Type Reason);
+	UFUNCTION() void HandleControllerEndPlay(AActor* Actor, EEndPlayReason::Type Reason);
+	UFUNCTION() void HandleSequenceFinished();
+	UFUNCTION() void HandleSequenceStopped();
+	UFUNCTION() void HandleSequenceDestroyed(AActor* Actor);
+	void HandleSequenceStoppedDeferred(FGuid ExpectedSession, TWeakObjectPtr<UMovieSceneSequencePlayer> ExpectedPlayer);
+	void ClearSequenceBindings();
+	bool EndExternalCameraControlWithTransition(int64 Token, EGKitCameraReturnMode ReturnMode,
+		const FGKitCameraTransition& Transition);
+	void FinalizeCinematicSession(EGKitCinematicEndReason Reason);
+	FGuid PlayCinematicInternal(const FGKitCinematicOptions& Options, UGKitCinematicCueComponent* Cue);
+	void CleanupFailedCinematicPreparation(ALevelSequenceActor* Actor, bool bOwnedActor,
+		UMovieSceneBindingOverrides* OriginalOverrides, UMovieSceneBindingOverrides* TemporaryOverrides);
 };
