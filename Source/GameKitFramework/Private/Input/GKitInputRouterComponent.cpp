@@ -606,8 +606,20 @@ void UGKitInputRouterComponent::CompactInputRouteOverrides()
 void UGKitInputRouterComponent::RefreshRouteOwnerBindings()
 {
 	TSet<TWeakObjectPtr<AActor>> DesiredOwners;
+	const auto AddActorOrComponentOwner = [&DesiredOwners](UObject* Object)
+	{
+		if (AActor* Actor = Cast<AActor>(Object); IsValid(Actor)) DesiredOwners.Add(Actor);
+		else if (const UActorComponent* Component = Cast<UActorComponent>(Object))
+			if (IsValid(Component->GetOwner())) DesiredOwners.Add(Component->GetOwner());
+	};
 	for (const FInputRouteOverride& Entry : InputRouteOverrides)
+	{
 		if (Entry.ScopeOwner.IsValid() && Entry.ScopeOwnerActor.IsValid()) DesiredOwners.Add(Entry.ScopeOwnerActor);
+		if (Entry.bHasLook && Entry.Look.bExplicitReceiverWasSet)
+			AddActorOrComponentOwner(Entry.Look.ExplicitReceiver.Get());
+		if (Entry.bHasZoom && Entry.Zoom.bExplicitReceiverWasSet)
+			AddActorOrComponentOwner(Entry.Zoom.ExplicitReceiver.Get());
+	}
 	for (auto It = InputRouteOwnerActors.CreateIterator(); It; ++It)
 	{
 		if (!DesiredOwners.Contains(*It))
@@ -628,9 +640,19 @@ void UGKitInputRouterComponent::RefreshRouteOwnerBindings()
 
 void UGKitInputRouterComponent::HandleInputRouteOwnerEndPlay(AActor* Actor, EEndPlayReason::Type)
 {
-	InputRouteOverrides.RemoveAll([Actor](const FInputRouteOverride& Entry)
+	const auto ReceiverOwnedByActor = [Actor](const FRuntimeInputRouteTarget& Target)
 	{
-		return Entry.ScopeOwnerActor.Get() == Actor || Entry.ScopeOwner.Get() == Actor;
+		UObject* Receiver = Target.ExplicitReceiver.Get(true);
+		if (Receiver == Actor) return true;
+		if (const UActorComponent* Component = Cast<UActorComponent>(Receiver))
+			return Component->GetOwner() == Actor;
+		return false;
+	};
+	InputRouteOverrides.RemoveAll([Actor, &ReceiverOwnedByActor](const FInputRouteOverride& Entry)
+	{
+		return Entry.ScopeOwnerActor.Get(true) == Actor || Entry.ScopeOwner.Get(true) == Actor
+			|| (Entry.bHasLook && ReceiverOwnedByActor(Entry.Look))
+			|| (Entry.bHasZoom && ReceiverOwnedByActor(Entry.Zoom));
 	});
 	RefreshRouteOwnerBindings();
 }
@@ -689,10 +711,12 @@ void UGKitInputRouterComponent::DispatchLook(const FVector2D DeltaDegrees)
 	{
 		UGKitCameraOperatorComponent* Operator = ResolveActiveGKitRig(TEXT("Look"));
 		if (!IsValid(Operator)) return;
-		if (Operator->GetAimMode() != EGKitCameraAimMode::Controlled)
+		const bool bOperatorAcceptsLook = Operator->GetAimMode() == EGKitCameraAimMode::Controlled
+			|| (Operator->GetAimMode() == EGKitCameraAimMode::LookAtFocus && Operator->UsesOperatorArmOrbit());
+		if (!bOperatorAcceptsLook)
 		{
 			const FString Signature = FString::Printf(TEXT("active-rig-look-unsupported|%s"), *GetNameSafe(Operator));
-			WarnRouteOnce(Signature, TEXT("Input Router Look targets the Active GKit Rig, but its Camera Operator Rotation Source does not accept Look input. Select Controlled or route Look elsewhere."));
+			WarnRouteOnce(Signature, TEXT("Input Router Look targets the Active GKit Rig, but this Operator cannot accept Look input. Select Camera Orientation Source = Controlled, or select Look At Aim Target with SpringArm Override for orbit control."));
 			return;
 		}
 		Receiver = Operator;

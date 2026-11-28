@@ -545,7 +545,9 @@ void UGKitMoveCameraAsyncAction::Activate()
 			return;
 		}
 		Anchor = CreatedAnchor;
-		StartTransform = CreatedAnchor->GetComponentTransform();
+		// Move from the currently resolved visual anchor point, removing authored
+		// Position Offset so DampedTrack applies it once after the target is replaced.
+		StartTransform = CreatedAnchor->GetMoveStartWorldTransform();
 	}
 	else
 	{

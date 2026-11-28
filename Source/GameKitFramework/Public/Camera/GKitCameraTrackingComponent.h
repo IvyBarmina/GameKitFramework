@@ -42,6 +42,8 @@ public:
 
 	UFUNCTION(BlueprintPure, Category="GKit|Camera|Tracking")
 	FTransform GetResolvedWorldTransform() const { return ResolvedWorldTransform; }
+	/** Raw world target to begin an absolute move from the current resolved point, compensating authored offsets once. */
+	FTransform GetMoveStartWorldTransform() const;
 
 	UFUNCTION(BlueprintPure, Category="GKit|Camera|Tracking")
 	bool HasValidTrackingSource() const;

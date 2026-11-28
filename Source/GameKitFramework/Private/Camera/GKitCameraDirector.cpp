@@ -14,6 +14,7 @@
 #include "Camera/GKitCameraUtils.h"
 #include "Camera/GKitCameraDiagnostics.h"
 #include "DisplayDebugHelpers.h"
+#include "CoreGlobals.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -26,14 +27,16 @@ DEFINE_LOG_CATEGORY_STATIC(LogGKitCameraDirector, Log, All);
 
 namespace
 {
-	void LogFallbackRigSpawn(const TCHAR* Context, AActor* Pawn, AActor* Rig,
+	void LogFallbackRigSpawn(const TCHAR* Context, const TCHAR* Reason, AActor* Pawn,
+		AActor* PreviousBaseSource, AActor* Rig,
 		UGKitCameraOperatorComponent* Operator, UCameraComponent* Camera)
 	{
 		if (!GKitCameraDiagnostics::IsLifecycleLoggingEnabled()) return;
 		UE_LOG(LogGKitCameraDirector, Log,
-			TEXT("[Lifecycle][Frame=%llu] GameplayFallbackSpawn Context=%s Pawn=%s(%p) Rig=%s(%p) Operator=%s(%p) Camera=%s(%p)"),
-			static_cast<unsigned long long>(GFrameCounter), Context,
+			TEXT("[Lifecycle][Frame=%llu] GameplayFallbackSpawn Context=%s Reason=%s Pawn=%s(%p) PreviousBase=%s(%p) Rig=%s(%p) Operator=%s(%p) Camera=%s(%p)"),
+			static_cast<unsigned long long>(GFrameCounter), Context, Reason,
 			*GetNameSafe(Pawn), static_cast<const void*>(Pawn),
+			*GetNameSafe(PreviousBaseSource), static_cast<const void*>(PreviousBaseSource),
 			*GetNameSafe(Rig), static_cast<const void*>(Rig),
 			*GetNameSafe(Operator), static_cast<const void*>(Operator),
 			*GetNameSafe(Camera), static_cast<const void*>(Camera));
@@ -735,7 +738,8 @@ FGuid AGKitCameraDirector::RequestPawnView(APawn* Pawn, const FGKitCameraActivat
 			Camera = Operator ? Operator->GetCamera() : nullptr;
 			if (!Operator || !IsValid(Camera)) { Source->Destroy(); return FGuid(); }
 			OwnedRigs.Add(Source);
-			LogFallbackRigSpawn(TEXT("RequestPawnView"), Pawn, Source, Operator, Camera);
+			LogFallbackRigSpawn(TEXT("RequestPawnView"), TEXT("Pawn has no usable camera source after recovery checks"),
+				Pawn, BaseCamera.Source.Get(), Source, Operator, Camera);
 			Operator->InitializeForPawn(Pawn, Cast<APlayerController>(Pawn->GetController()), true);
 			if (UGKitCameraTrackingComponent* Anchor = Operator->GetAnchor()) Anchor->SetTargetActor(Pawn, true);
 			bSpawnedRig = true;
@@ -859,6 +863,15 @@ bool AGKitCameraDirector::ReleaseCamera(const FGuid Handle, const FGKitCameraTra
 	return FinalizeCameraRequest(Handle, EGKitCameraShotEndReason::Stopped, &Transition, ReturnMode, true);
 }
 
+bool AGKitCameraDirector::SetCameraRequestOwner(const FGuid Handle, AActor* LifecycleOwnerActor)
+{
+	FCameraRequest* Request = Requests.Find(Handle);
+	if (!Request || !IsValid(LifecycleOwnerActor) || LifecycleOwnerActor->GetWorld() != GetWorld()) return false;
+	Request->LifecycleOwner = LifecycleOwnerActor;
+	RefreshObservedActors();
+	return true;
+}
+
 bool AGKitCameraDirector::FinalizeCameraRequest(
 	const FGuid Handle,
 	const EGKitCameraShotEndReason Reason,
@@ -965,6 +978,8 @@ void AGKitCameraDirector::UnregisterCameraMove(const FGuid CameraHandle, UGKitMo
 
 bool AGKitCameraDirector::ResolveBaseCamera(FCameraRequest& OutBase)
 {
+	APawn* PreviousBasePawn = BasePawn.Get();
+	const FCameraRequest PreviousBase = BaseCamera;
 	APlayerController* Controller = LocalController();
 	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
 	if (!IsValid(Pawn)) Pawn = nullptr;
@@ -990,10 +1005,42 @@ bool AGKitCameraDirector::ResolveBaseCamera(FCameraRequest& OutBase)
 	AActor* Source = Pawn;
 	if (!ResolveCamera(Pawn, nullptr, Camera))
 	{
-		UGKitCameraOperatorComponent* ExistingOperator = FindOperator(Pawn);
-		if (IsOperatorReconstructionPending(Pawn)
-			|| (ExistingOperator && ExistingOperator->IsCameraReferenceRecoveryPending()))
+		AActor* PreviousSource = PreviousBase.Source.Get();
+		const bool bPreviousBaseIsGameplayFallback = PreviousBasePawn == Pawn
+			&& PreviousBase.ExplicitPawn.Get() == Pawn && IsValid(PreviousSource)
+			&& PreviousSource != Pawn && OwnedRigs.Contains(PreviousSource);
+		UGKitCameraOperatorComponent* PreviousFallbackOperator = bPreviousBaseIsGameplayFallback
+			? FindOperator(PreviousSource) : nullptr;
+		if (bPreviousBaseIsGameplayFallback)
 		{
+			UCameraComponent* PreviousFallbackCamera = nullptr;
+			if (ResolveCamera(PreviousSource, nullptr, PreviousFallbackCamera))
+			{
+				BasePawn = Pawn;
+				BaseCamera = PreviousBase;
+				BaseCamera.Camera = PreviousFallbackCamera;
+				OutBase = BaseCamera;
+				return true;
+			}
+		}
+		UGKitCameraOperatorComponent* ExistingOperator = FindOperator(Pawn);
+		const bool bEngineReconstructionInProgress = GIsReconstructingBlueprintInstances
+			|| Pawn->IsRunningUserConstructionScript()
+			|| (bPreviousBaseIsGameplayFallback && PreviousSource->IsRunningUserConstructionScript());
+		const bool bPreviousFallbackRecoveryPending = bPreviousBaseIsGameplayFallback
+			&& (IsOperatorReconstructionPending(PreviousSource)
+				|| (PreviousFallbackOperator && PreviousFallbackOperator->IsCameraReferenceRecoveryPending()));
+		if (bEngineReconstructionInProgress || IsOperatorReconstructionPending(Pawn)
+			|| (ExistingOperator && ExistingOperator->IsCameraReferenceRecoveryPending())
+			|| bPreviousFallbackRecoveryPending)
+		{
+			// Keep the last logical base request while UE replaces Blueprint-created
+			// components. ResolveCamera retries against the same Actor on the next update.
+			if (PreviousBasePawn == Pawn && PreviousBase.Source.IsValid())
+			{
+				BasePawn = PreviousBasePawn;
+				BaseCamera = PreviousBase;
+			}
 			OutBase = BaseCamera;
 			return false;
 		}
@@ -1010,7 +1057,8 @@ bool AGKitCameraDirector::ResolveBaseCamera(FCameraRequest& OutBase)
 					Source = Rig;
 					Camera = Operator->GetCamera();
 					OwnedRigs.Add(Rig);
-					LogFallbackRigSpawn(TEXT("ResolveBaseCamera"), Pawn, Rig, Operator, Camera);
+					LogFallbackRigSpawn(TEXT("ResolveBaseCamera"), TEXT("Pawn has no usable camera source after recovery checks"),
+						Pawn, PreviousSource, Rig, Operator, Camera);
 					Operator->InitializeForPawn(Pawn, Controller, true);
 					if (Operator->GetAnchor()) Operator->GetAnchor()->SetTargetActor(Pawn, true);
 				}
@@ -1229,7 +1277,11 @@ bool AGKitCameraDirector::ResolveTopCamera(FCameraRequest& OutRequest)
 			: !Request->bUseCalcCamera;
 		const UGKitCameraOperatorComponent* RecoveryOperator = !bInvalidSource && bInvalidCamera
 			? FindOperator(Request->Source.Get()) : nullptr;
+		const AActor* RequestSource = Request->Source.Get();
+		const bool bEngineReconstructionInProgress = GIsReconstructingBlueprintInstances
+			|| (IsValid(RequestSource) && RequestSource->IsRunningUserConstructionScript());
 		if ((bInvalidSource || bInvalidCamera)
+			&& !bEngineReconstructionInProgress
 			&& !(RecoveryOperator && RecoveryOperator->IsCameraReferenceRecoveryPending())
 			&& !(bInvalidCamera && IsOperatorReconstructionPending(Request->Source.Get())))
 		{
@@ -1248,9 +1300,12 @@ bool AGKitCameraDirector::ResolveTopCamera(FCameraRequest& OutRequest)
 		}
 		if (!Request->Camera.IsValid() && !Request->bUseCalcCamera)
 		{
+			const AActor* RequestSource = Request->Source.Get();
 			const UGKitCameraOperatorComponent* RecoveryOperator = Request->Source.IsValid()
 				? FindOperator(Request->Source.Get()) : nullptr;
-			if ((RecoveryOperator && RecoveryOperator->IsCameraReferenceRecoveryPending())
+			if (GIsReconstructingBlueprintInstances
+				|| (IsValid(RequestSource) && RequestSource->IsRunningUserConstructionScript())
+				|| (RecoveryOperator && RecoveryOperator->IsCameraReferenceRecoveryPending())
 				|| IsOperatorReconstructionPending(Request->Source.Get())) continue;
 		}
 		OutRequest = *Request;
@@ -1777,7 +1832,8 @@ void AGKitCameraDirector::UpdatePossession()
 					continue;
 				}
 				OwnedRigs.Add(Source);
-				LogFallbackRigSpawn(TEXT("UpdatePossession"), Pawn, Source, SpawnedOperator, Camera);
+				LogFallbackRigSpawn(TEXT("UpdatePossession"), TEXT("Possessed Pawn has no usable camera source after recovery checks"),
+					Pawn, BaseCamera.Source.Get(), Source, SpawnedOperator, Camera);
 				SpawnedOperator->InitializeForPawn(Pawn, Controller, true);
 				if (UGKitCameraTrackingComponent* Anchor = SpawnedOperator->GetAnchor()) Anchor->SetTargetActor(Pawn, true);
 			}
@@ -2023,7 +2079,8 @@ void AGKitCameraDirector::HandleSourceEndPlay(AActor* Actor, EEndPlayReason::Typ
 			RequestsToFinalize.Add(Handle);
 			continue;
 		}
-		const bool bReferencesActor = Request->Source.Get(true) == Actor || Request->ExplicitPawn.Get(true) == Actor
+		const bool bReferencesActor = Request->Source.Get(true) == Actor || Request->LifecycleOwner.Get(true) == Actor
+			|| Request->ExplicitPawn.Get(true) == Actor
 			|| StateReferencesActor(Request->EffectiveState) || ActivationReferencesActor(Request->Activation);
 		if (bReferencesActor) RequestsToFinalize.Add(Handle);
 	}
@@ -2073,6 +2130,7 @@ void AGKitCameraDirector::RefreshObservedActors()
 		if (const FCameraRequest* Request = Requests.Find(Handle))
 		{
 			Add(Request->Source.Get());
+			Add(Request->LifecycleOwner.Get());
 			Add(Request->ExplicitPawn.Get());
 			Add(Request->EffectiveState.Anchor.Actor.Get());
 			Add(Request->EffectiveState.Focus.Actor.Get());

@@ -3,6 +3,7 @@
 #include "Camera/CameraComponent.h"
 #include "Camera/GKitCameraDirector.h"
 #include "Camera/GKitCameraOperatorComponent.h"
+#include "Input/GKitInputRouterComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/LocalPlayer.h"
@@ -28,6 +29,32 @@ namespace
 		}
 		return nullptr;
 	}
+
+	APlayerController* ResolveLocalPlayerController(UObject* WorldContextObject, APlayerController* ExplicitController)
+	{
+		if (IsValid(ExplicitController))
+			return ExplicitController->IsLocalController() ? ExplicitController : nullptr;
+		if (!IsValid(WorldContextObject) || !GEngine) return nullptr;
+
+		UWorld* World = GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull);
+		if (!IsValid(World)) return nullptr;
+
+		AActor* ContextActor = Cast<AActor>(WorldContextObject);
+		if (const UActorComponent* Component = Cast<UActorComponent>(WorldContextObject))
+			ContextActor = Component->GetOwner();
+		if (APlayerController* Controller = ResolveLocalController(ContextActor);
+			IsValid(Controller) && Controller->GetWorld() == World)
+			return Controller;
+
+		UGameInstance* GameInstance = World->GetGameInstance();
+		const TArray<ULocalPlayer*> Players = GameInstance ? GameInstance->GetLocalPlayers() : TArray<ULocalPlayer*>();
+		if (Players.Num() == 1 && IsValid(Players[0]))
+		{
+			APlayerController* Controller = Players[0]->GetPlayerController(World);
+			if (IsValid(Controller) && Controller->IsLocalController()) return Controller;
+		}
+		return nullptr;
+	}
 }
 
 APlayerCameraManager* UGKitCameraBlueprintLibrary::GetPlayerCameraManagerForController(AController* Controller)
@@ -36,31 +63,138 @@ APlayerCameraManager* UGKitCameraBlueprintLibrary::GetPlayerCameraManagerForCont
 	return IsValid(PlayerController) ? PlayerController->PlayerCameraManager : nullptr;
 }
 
+UGKitInputRouterComponent* UGKitCameraBlueprintLibrary::GetGKitInputRouter(
+	UObject* WorldContextObject, APlayerController* PlayerController)
+{
+	APlayerController* LocalController = ResolveLocalPlayerController(WorldContextObject, PlayerController);
+	if (!IsValid(LocalController)) return nullptr;
+
+	TArray<UGKitInputRouterComponent*> Routers;
+	LocalController->GetComponents(Routers);
+	if (Routers.Num() > 1)
+	{
+		UE_LOG(LogGKitCameraBlueprintLibrary, Error,
+			TEXT("PlayerController %s has multiple GKit Input Routers; returning None."), *GetNameSafe(LocalController));
+		return nullptr;
+	}
+	return Routers.IsEmpty() ? nullptr : Routers[0];
+}
+
+UGKitCameraOperatorComponent* UGKitCameraBlueprintLibrary::GetCameraOperatorFromActor(AActor* Actor)
+{
+	if (!IsValid(Actor)) return nullptr;
+
+	TArray<UGKitCameraOperatorComponent*> Operators;
+	Actor->GetComponents(Operators);
+	if (Operators.Num() > 1)
+	{
+		UE_LOG(LogGKitCameraBlueprintLibrary, Error,
+			TEXT("Camera source %s has multiple GKit Camera Operators; select a source with one unambiguous Operator."),
+			*GetNameSafe(Actor));
+		return nullptr;
+	}
+	if (Operators.IsEmpty() || !IsValid(Operators[0]) || !Operators[0]->ResolveReferences()) return nullptr;
+	return Operators[0];
+}
+
+bool UGKitCameraBlueprintLibrary::BeginInteractiveCamera(UObject* WorldContextObject, AActor* CameraSource,
+	const FGKitCameraTransition& Transition, const FGKitCameraActivation& Activation,
+	FGKitInteractiveCameraHandle& InteractiveHandle, FString& FailureReason,
+	UObject* ScopeOwner, APlayerController* PlayerController)
+{
+	InteractiveHandle = FGKitInteractiveCameraHandle();
+	FailureReason.Reset();
+	const auto Fail = [&FailureReason](const TCHAR* Reason)
+	{
+		FailureReason = Reason;
+		return false;
+	};
+
+	if (!IsValid(CameraSource)) return Fail(TEXT("Camera Source is required and must still be valid."));
+	APlayerController* LocalController = ResolveLocalPlayerController(WorldContextObject, PlayerController);
+	if (!IsValid(LocalController)) return Fail(TEXT("Could not resolve one local PlayerController; pass it explicitly."));
+	AGKitCameraDirector* Director = Cast<AGKitCameraDirector>(LocalController->PlayerCameraManager);
+	UGKitInputRouterComponent* InputRouter = GetGKitInputRouter(WorldContextObject, LocalController);
+	if (!IsValid(Director)) return Fail(TEXT("The local PlayerController does not use a GKit Camera Director."));
+	if (!IsValid(InputRouter)) return Fail(TEXT("The local PlayerController has no unique GKit Input Router."));
+	if (CameraSource->GetWorld() != Director->GetWorld()) return Fail(TEXT("Camera Source must belong to the local PlayerController's World."));
+
+	UGKitCameraOperatorComponent* Operator = GetCameraOperatorFromActor(CameraSource);
+	UCameraComponent* Camera = IsValid(Operator) ? Operator->GetCamera() : nullptr;
+	if (!IsValid(Operator) || !IsValid(Camera) || Camera->GetOwner() != CameraSource)
+		return Fail(TEXT("Camera Source must contain one resolved GKit Camera Operator with its owned Camera Component."));
+
+	if (!IsValid(ScopeOwner))
+	{
+		ScopeOwner = Cast<AActor>(WorldContextObject);
+		if (!IsValid(ScopeOwner))
+			if (const UActorComponent* ContextComponent = Cast<UActorComponent>(WorldContextObject))
+				ScopeOwner = ContextComponent->GetOwner();
+		if (!IsValid(ScopeOwner)) ScopeOwner = IsValid(WorldContextObject) ? WorldContextObject : LocalController;
+	}
+	if (!IsValid(ScopeOwner)) return Fail(TEXT("Scope Owner must be a valid UObject."));
+
+	const FGuid CameraRequest = Director->UseCamera(CameraSource, Camera, Activation, Transition);
+	if (!CameraRequest.IsValid()) return Fail(TEXT("Camera Director rejected the Camera Source request."));
+	AActor* ScopeOwnerActor = Cast<AActor>(ScopeOwner);
+	if (!ScopeOwnerActor)
+		if (const UActorComponent* ScopeOwnerComponent = Cast<UActorComponent>(ScopeOwner))
+			ScopeOwnerActor = ScopeOwnerComponent->GetOwner();
+	if (IsValid(ScopeOwnerActor) && !Director->SetCameraRequestOwner(CameraRequest, ScopeOwnerActor))
+	{
+		FGKitCameraTransition ImmediateTransition;
+		ImmediateTransition.BlendTime = 0.0f;
+		Director->ReleaseCamera(CameraRequest, ImmediateTransition, EGKitCameraReturnMode::Resume);
+		return Fail(TEXT("Camera Director could not bind the request to the Scope Owner's Actor lifetime."));
+	}
+
+	const FGuid InputRoute = InputRouter->PushCameraControl(ScopeOwner, Operator);
+	if (!InputRoute.IsValid())
+	{
+		FGKitCameraTransition ImmediateTransition;
+		ImmediateTransition.BlendTime = 0.0f;
+		Director->ReleaseCamera(CameraRequest, ImmediateTransition, EGKitCameraReturnMode::Resume);
+		return Fail(TEXT("Input Router rejected the temporary Look/Zoom route; the Camera request was rolled back."));
+	}
+
+	InteractiveHandle.CameraRequestHandle = CameraRequest;
+	InteractiveHandle.InputRouteHandle = InputRoute;
+	return true;
+}
+
+bool UGKitCameraBlueprintLibrary::EndInteractiveCamera(UObject* WorldContextObject,
+	const FGKitInteractiveCameraHandle& InteractiveHandle, const FGKitCameraTransition& Transition,
+	APlayerController* PlayerController)
+{
+	if (!InteractiveHandle.CameraRequestHandle.IsValid() && !InteractiveHandle.InputRouteHandle.IsValid()) return true;
+
+	APlayerController* LocalController = ResolveLocalPlayerController(WorldContextObject, PlayerController);
+	AGKitCameraDirector* Director = IsValid(LocalController)
+		? Cast<AGKitCameraDirector>(LocalController->PlayerCameraManager) : nullptr;
+	UGKitInputRouterComponent* InputRouter = GetGKitInputRouter(WorldContextObject, LocalController);
+
+	bool bRouteReleased = !InteractiveHandle.InputRouteHandle.IsValid();
+	if (InteractiveHandle.InputRouteHandle.IsValid() && IsValid(InputRouter))
+	{
+		// False means this exact token was already removed (for example by its owner's EndPlay).
+		InputRouter->ReleaseInputRoute(InteractiveHandle.InputRouteHandle);
+		bRouteReleased = true;
+	}
+
+	bool bRequestReleased = !InteractiveHandle.CameraRequestHandle.IsValid();
+	if (InteractiveHandle.CameraRequestHandle.IsValid() && IsValid(Director))
+	{
+		bRequestReleased = !Director->IsCameraRequestRegistered(InteractiveHandle.CameraRequestHandle)
+			|| Director->ReleaseCamera(InteractiveHandle.CameraRequestHandle, Transition, EGKitCameraReturnMode::Resume);
+	}
+	return bRouteReleased && bRequestReleased;
+}
+
 AGKitCameraDirector* UGKitCameraBlueprintLibrary::ResolveDirector(UObject* WorldContextObject,
 	APlayerController* ExplicitController)
 {
-	if (IsValid(ExplicitController))
-	{
-		if (!ExplicitController->IsLocalController()) return nullptr;
-		return Cast<AGKitCameraDirector>(ExplicitController->PlayerCameraManager);
-	}
-	if (!WorldContextObject || !GEngine) return nullptr;
-	UWorld* World = GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull);
-	if (!World) return nullptr;
-	APlayerController* Controller = ResolveLocalController(Cast<AActor>(WorldContextObject));
-	if (!Controller)
-	{
-		if (const UActorComponent* Component = Cast<UActorComponent>(WorldContextObject))
-			Controller = ResolveLocalController(Component->GetOwner());
-	}
-	if (Controller && Controller->GetWorld() == World) return Cast<AGKitCameraDirector>(Controller->PlayerCameraManager);
-	UGameInstance* GameInstance = World->GetGameInstance();
-	const TArray<ULocalPlayer*> Players = GameInstance ? GameInstance->GetLocalPlayers() : TArray<ULocalPlayer*>();
-	if (Players.Num() == 1 && IsValid(Players[0]))
-	{
-		Controller = Players[0]->GetPlayerController(World);
-		if (IsValid(Controller) && Controller->IsLocalController()) return Cast<AGKitCameraDirector>(Controller->PlayerCameraManager);
-	}
+	APlayerController* Controller = ResolveLocalPlayerController(WorldContextObject, ExplicitController);
+	if (IsValid(Controller)) return Cast<AGKitCameraDirector>(Controller->PlayerCameraManager);
 	UE_LOG(LogGKitCameraBlueprintLibrary, Warning,
 		TEXT("Camera operation rejected: local PlayerController is ambiguous for context %s; pass it explicitly."),
 		*GetNameSafe(WorldContextObject));

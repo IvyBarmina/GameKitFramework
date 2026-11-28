@@ -54,21 +54,21 @@ public:
 	UGKitInputRouterComponent();
 
 	/** Re-evaluates Application Phase, UI Flow policy, profile and explicitly requested input modes. */
-	UFUNCTION(BlueprintCallable, Category="GKit|Input")
+	UFUNCTION(BlueprintCallable, Category="GKit|Input", meta=(ToolTip="Re-read the existing Input Profile and reconcile the current Application Phase, UI Flow policy and explicitly requested modes with their existing Mapping Contexts. It does not create or select Input Actions."))
 	void RefreshInputRouting();
 
 	/** Enables the profile's Inspect context and suppresses Gameplay context while Inspect is active. */
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Modes")
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Modes", meta=(ToolTip="Enable or disable the existing profile's Inspect input context and Inspect routing. This does not change camera ViewTarget or create an Input Mapping Context."))
 	void SetInspectInputEnabled(bool bEnabled);
 
 	/** Replaces one owner's independent Camera, Gameplay and Interaction input blocks. */
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Policy")
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Policy", meta=(ToolTip="Replace the blocks owned by Policy Owner for Camera, Gameplay and Interaction independently. A true block suppresses that input family until this owner is cleared or updated; Camera blocking does not itself block movement."))
 	void SetInputPolicy(FGuid PolicyOwner, bool bBlockCamera, bool bBlockGameplay, bool bBlockInteraction);
 	/** Removes every input block owned by this token. */
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Policy")
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Policy", meta=(ToolTip="Remove every input block owned by this Policy Owner. Required token must match the owner that set the policy; unrelated owners remain unchanged."))
 	void ClearInputPolicy(FGuid PolicyOwner);
 	/** Adds/removes the optional Cinematic Skip mapping for one explicit owner token. */
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Policy")
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Policy", meta=(ToolTip="Enable or remove automatic routing of the existing Input Profile Skip Action for this session token. This does not change whether the Cinematic itself allows Skip."))
 	void SetCinematicInputEnabled(FGuid SessionOwner, bool bEnabled);
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Input|Camera", meta=(ToolTip="Default Look recipient when no live owner-scoped Look override is active. ViewTarget changes never alter this route."))
@@ -77,50 +77,50 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit|Input|Camera", meta=(ToolTip="Default Zoom recipient when no live owner-scoped Zoom override is active. Defaults to None."))
 	FGKitInputReceiverTarget DefaultZoomReceiver;
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(AutoCreateRefTerm="Target"))
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(AutoCreateRefTerm="Target", ToolTip="Required receiver target. Replaces the persistent default Look destination; it remains until another default is assigned. This does not change ViewTarget."))
 	bool SetDefaultLookReceiver(const FGKitInputReceiverTarget& Target);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(AutoCreateRefTerm="Target"))
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(AutoCreateRefTerm="Target", ToolTip="Required receiver target. Replaces the persistent default Zoom destination; it remains until another default is assigned. This does not change ViewTarget."))
 	bool SetDefaultZoomReceiver(const FGKitInputReceiverTarget& Target);
 
 	/** Push one owner-scoped Look route. The returned token can be released in any order. */
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(AutoCreateRefTerm="Target"))
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(AutoCreateRefTerm="Target", ToolTip="Required Scope Owner and receiver Target. Temporarily overrides only Look until this route token is released, the Scope Owner Actor ends play, or the explicit receiver's Actor ends play; it never changes camera requests or ViewTarget."))
 	FGuid PushLookReceiver(UObject* ScopeOwner, const FGKitInputReceiverTarget& Target);
 
 	/** Push one owner-scoped Zoom route. The returned token can be released in any order. */
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(AutoCreateRefTerm="Target"))
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(AutoCreateRefTerm="Target", ToolTip="Required Scope Owner and receiver Target. Temporarily overrides only Zoom until this route token is released, the Scope Owner Actor ends play, or the explicit receiver's Actor ends play; it never changes camera requests or ViewTarget."))
 	FGuid PushZoomReceiver(UObject* ScopeOwner, const FGKitInputReceiverTarget& Target);
 
 	/** Push Look and Zoom to one explicit Operator with one atomic owner token. */
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera")
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(ToolTip="Required Scope Owner and existing Camera Operator implementing GKit Input Receiver. Temporarily routes both Look and Zoom to this Operator; release the returned token after the interactive view. Actor-owned routes are also released at the owner's EndPlay or when the receiver's Actor ends play. This does not activate a camera."))
 	FGuid PushCameraControl(UObject* ScopeOwner, UGKitCameraOperatorComponent* Operator);
 
 	/** Release only the route override represented by this token. Releasing twice is safe. */
-	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera")
+	UFUNCTION(BlueprintCallable, Category="GKit|Input|Camera", meta=(ToolTip="Required route token returned by a Push route operation. Removes only that temporary Look/Zoom override; other owners and defaults remain unchanged. Repeating the call is safe."))
 	bool ReleaseInputRoute(FGuid RouteHandle);
 
-	UFUNCTION(BlueprintPure, Category="GKit|Input|Camera")
+	UFUNCTION(BlueprintPure, Category="GKit|Input|Camera", meta=(ToolTip="Return the current highest-priority Look receiver after owner-scoped overrides. None means Look is not routed; this does not select a camera."))
 	UObject* GetEffectiveLookReceiver() const;
 
-	UFUNCTION(BlueprintPure, Category="GKit|Input|Camera")
+	UFUNCTION(BlueprintPure, Category="GKit|Input|Camera", meta=(ToolTip="Return the current highest-priority Zoom receiver after owner-scoped overrides. None means Zoom is not routed; this does not select a camera."))
 	UObject* GetEffectiveZoomReceiver() const;
 
 	/** Owner-scoped temporary camera policy. Releasing one owner never clears another system's block. */
 	void SetCameraInputBlocked(FGuid PolicyOwner, bool bBlocked);
 	void ClearCameraInputPolicy(FGuid PolicyOwner);
 
-	UFUNCTION(BlueprintPure, Category="GKit|Input")
+	UFUNCTION(BlueprintPure, Category="GKit|Input", meta=(ToolTip="Report whether Gameplay input such as movement is currently available after Application, UIFlow and owner-scoped policies."))
 	bool IsGameplayInputAvailable() const { return bGameplayInputAvailable; }
 
 	/** False asks gameplay interaction components to cancel and release active Press/Hold actions. */
-	UFUNCTION(BlueprintPure, Category="GKit|Input")
+	UFUNCTION(BlueprintPure, Category="GKit|Input", meta=(ToolTip="Report whether world Interaction input is available. False also asks interaction components to cancel active Press/Hold actions."))
 	bool IsWorldInteractionAvailable() const { return bWorldInteractionAvailable; }
 
 	/** Camera Look/Zoom can remain available in Loading or the active Inspect context while gameplay movement is disabled. UIOnly and owner-scoped camera blocks remain authoritative. */
-	UFUNCTION(BlueprintPure, Category="GKit|Input")
+	UFUNCTION(BlueprintPure, Category="GKit|Input", meta=(ToolTip="Report whether Camera Look/Zoom input is available after phase, Inspect, UIOnly and Camera policy checks. Gameplay movement availability is independent."))
 	bool IsCameraInputAvailable() const { return bCameraInputAvailable; }
 
-	UFUNCTION(BlueprintPure, Category="GKit|Input")
+	UFUNCTION(BlueprintPure, Category="GKit|Input", meta=(ToolTip="Return the active existing GKit Input Profile. None means no profile is currently resolved; this getter does not load or create a profile."))
 	UGKitInputProfile* GetActiveInputProfile() const { return ActiveInputProfile; }
 
 	UPROPERTY(BlueprintAssignable, Category="GKit|Input")

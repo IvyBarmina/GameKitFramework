@@ -7,6 +7,15 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogGKitCameraTracking, Log, All);
 
+namespace
+{
+	constexpr float TrackingDebugAxisLength = 22.0f;
+	constexpr float TrackingDebugLongLineStart = 35.0f;
+	constexpr float TrackingDebugLongLineMaxLength = 250.0f;
+	static_assert(TrackingDebugAxisLength + 5.0f < TrackingDebugLongLineStart,
+		"Long tracking links must start beyond the short local axes.");
+}
+
 UGKitCameraTrackingComponent::UGKitCameraTrackingComponent(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
@@ -80,6 +89,8 @@ void UGKitCameraTrackingComponent::SetTargetComponent(USceneComponent* NewTarget
 void UGKitCameraTrackingComponent::SetWorldTransform(FTransform NewWorldTransform, const bool bSnap)
 {
 	if (NewWorldTransform.ContainsNaN()) return;
+	const bool bAlreadyWorldDriven = TrackingSource == EGKitCameraTrackingSource::WorldTransform
+		&& !TargetActor && !TargetComponent && TargetSocket.IsNone();
 	WorldTransform = NewWorldTransform;
 	TargetActor = nullptr;
 	TargetComponent = nullptr;
@@ -87,7 +98,42 @@ void UGKitCameraTrackingComponent::SetWorldTransform(FTransform NewWorldTransfor
 	TrackingSource = EGKitCameraTrackingSource::WorldTransform;
 	CapturedSourceRotation = NewWorldTransform.GetRotation();
 	bWarnedInvalidSource = false;
+	if (bAlreadyWorldDriven && !bSnap)
+	{
+		// Repeated movement samples replace only the desired target. Preserve the current
+		// DampedTrack state and look-ahead return instead of invalidating them every frame.
+		LastEvaluatedFrame = MAX_uint64;
+		return;
+	}
 	InvalidateFilter(bSnap);
+}
+
+FTransform UGKitCameraTrackingComponent::GetMoveStartWorldTransform() const
+{
+	FTransform SourceTransform;
+	FVector SourceVelocity;
+	const bool bHasSource = ResolveSource(SourceTransform, SourceVelocity);
+	(void)SourceVelocity;
+	const FTransform& VisualTransform = bInitialized
+		? ResolvedWorldTransform : GetComponentTransform();
+	FQuat SourceRotation = bHasSource ? SourceTransform.GetRotation() : VisualTransform.GetRotation();
+	const FQuat RotationOffset = TrackingSettings.RotationOffset.Quaternion();
+	if (bInitialized && TrackingSettings.RotationBinding != EGKitCameraRotationBinding::WorldFixed)
+	{
+		const FQuat UnoffsetRotation = TrackingSettings.OffsetSpace == EGKitCameraOffsetSpace::TargetLocal
+			? (VisualTransform.GetRotation() * RotationOffset.Inverse()).GetNormalized()
+			: (RotationOffset.Inverse() * VisualTransform.GetRotation()).GetNormalized();
+		if (TrackingSettings.RotationBinding == EGKitCameraRotationBinding::TargetYaw)
+			SourceRotation = FRotator(0.0f, UnoffsetRotation.Rotator().Yaw, 0.0f).Quaternion();
+		else
+			SourceRotation = UnoffsetRotation;
+	}
+
+	const FVector WorldPositionOffset = TrackingSettings.OffsetSpace == EGKitCameraOffsetSpace::TargetLocal
+		? SourceRotation.RotateVector(TrackingSettings.PositionOffset)
+		: TrackingSettings.PositionOffset;
+	return FTransform(SourceRotation, VisualTransform.GetLocation() - WorldPositionOffset,
+		VisualTransform.GetScale3D());
 }
 
 void UGKitCameraTrackingComponent::SetWorldPoint(const FVector NewWorldPoint, const bool bSnap)
@@ -350,31 +396,37 @@ void UGKitCameraTrackingComponent::DrawDebugTracking() const
 	{
 		(void)SourceVelocity;
 		const FVector SourceLocation = SourceTransform.GetLocation();
-		DrawDebugPoint(World, SourceLocation, 14.0f, FColor::Yellow, false, 0.0f);
-		DrawDebugDirectionalArrow(World, SourceLocation,
-			SourceLocation + SourceTransform.GetUnitAxis(EAxis::X) * 35.0f,
-			9.0f, FColor::Yellow, false, 0.0f, 0, 1.5f);
+		const FVector AxisOffset = SourceTransform.GetUnitAxis(EAxis::Z) * 2.0f;
+		DrawDebugPoint(World, SourceLocation, 6.0f, FColor::Yellow, false, 0.0f);
+		DrawDebugDirectionalArrow(World, SourceLocation + AxisOffset,
+			SourceLocation + AxisOffset + SourceTransform.GetUnitAxis(EAxis::X) * TrackingDebugAxisLength,
+			4.0f, FColor::Yellow, false, 0.0f, 0, 1.0f);
 	}
 
 	const FVector DesiredLocation = DesiredWorldTransform.GetLocation();
 	const FVector ResolvedLocation = ResolvedWorldTransform.GetLocation();
-	DrawDebugPoint(World, DesiredLocation, 12.0f, FColor(255, 128, 0), false, 0.0f);
-	DrawDebugPoint(World, ResolvedLocation, 16.0f, FColor::Green, false, 0.0f);
-	DrawDebugDirectionalArrow(World, DesiredLocation,
-		DesiredLocation + DesiredWorldTransform.GetUnitAxis(EAxis::X) * 32.0f,
-		8.0f, FColor(255, 128, 0), false, 0.0f, 0, 1.5f);
-	DrawDebugDirectionalArrow(World, ResolvedLocation,
-		ResolvedLocation + ResolvedWorldTransform.GetUnitAxis(EAxis::X) * 42.0f,
-		10.0f, FColor::Green, false, 0.0f, 0, 2.0f);
+	const FVector DesiredAxisOffset = DesiredWorldTransform.GetUnitAxis(EAxis::Z) * 4.0f;
+	const FVector ResolvedAxisOffset = ResolvedWorldTransform.GetUnitAxis(EAxis::Z) * 6.0f;
+	DrawDebugPoint(World, DesiredLocation, 6.0f, FColor(255, 128, 0), false, 0.0f);
+	DrawDebugPoint(World, ResolvedLocation, 7.0f, FColor::Green, false, 0.0f);
+	DrawDebugDirectionalArrow(World, DesiredLocation + DesiredAxisOffset,
+		DesiredLocation + DesiredAxisOffset + DesiredWorldTransform.GetUnitAxis(EAxis::X) * TrackingDebugAxisLength,
+		4.0f, FColor(255, 128, 0), false, 0.0f, 0, 1.0f);
+	DrawDebugDirectionalArrow(World, ResolvedLocation + ResolvedAxisOffset,
+		ResolvedLocation + ResolvedAxisOffset + ResolvedWorldTransform.GetUnitAxis(EAxis::X) * TrackingDebugAxisLength,
+		4.0f, FColor::Green, false, 0.0f, 0, 1.0f);
 	if (!DesiredLocation.Equals(ResolvedLocation, 0.5f))
 	{
 		const FVector Gap = DesiredLocation - ResolvedLocation;
 		const float GapDistance = Gap.Size();
-		const FVector DisplayEnd = ResolvedLocation + Gap.GetSafeNormal() * FMath::Min(GapDistance, 300.0f);
-		DrawDebugLine(World, ResolvedLocation, DisplayEnd, FColor::Red, false, 0.0f, 0, 1.25f);
-		if (GapDistance > 300.0f)
+		if (GapDistance > TrackingDebugLongLineStart)
 		{
-			DrawDebugString(World, DisplayEnd, FString::Printf(TEXT("Position gap: %.0f cm"), GapDistance),
+			const FVector GapDirection = Gap.GetSafeNormal();
+			const FVector DisplayStart = ResolvedLocation + GapDirection * TrackingDebugLongLineStart + FVector::UpVector * 8.0f;
+			const FVector DisplayEnd = DisplayStart + GapDirection
+				* FMath::Min(GapDistance - TrackingDebugLongLineStart, TrackingDebugLongLineMaxLength);
+			DrawDebugLine(World, DisplayStart, DisplayEnd, FColor::Red, false, 0.0f, 0, 0.0f);
+			DrawDebugString(World, DisplayEnd, FString::Printf(TEXT("Gap %.0f cm"), GapDistance),
 				nullptr, FColor::Red, 0.0f, true);
 		}
 	}

@@ -19,7 +19,7 @@ class GAMEKITFRAMEWORK_API UGKitMoveCameraAsyncAction : public UBlueprintAsyncAc
 	GENERATED_BODY()
 
 public:
-	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Movement", meta=(ToolTip="The absolute world transform movement reached its target."))
+	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Movement", meta=(ToolTip="The async interpolation finished writing the requested world transform to the Simple Camera or DampedTrack target. For a GKit rig this does not mean DampedTrack, SpringArm, or CameraComponent has finished settling at the final POV."))
 	FGKitMoveCameraHandleEvent Completed;
 
 	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Movement", meta=(ToolTip="This movement was explicitly cancelled, replaced by another movement, released, or its source ended."))
@@ -33,7 +33,7 @@ public:
 		FTransform WorldTransform, float Duration = 1.0f, EViewTargetBlendFunction Easing = VTBlend_Cubic,
 		float BlendExponent = 2.0f, APlayerController* PlayerController = nullptr);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Movement", meta=(BlueprintInternalUseOnly="true", WorldContext="WorldContextObject", AdvancedDisplay="BlendExponent,PlayerController", DisplayName="Move Rig Anchor To Transform", ToolTip="Move the Anchor target of a Director-created GKit rig to an absolute world transform. This does not write the rig actor or final CameraComponent transform."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Movement", meta=(BlueprintInternalUseOnly="true", WorldContext="WorldContextObject", AdvancedDisplay="BlendExponent,PlayerController", DisplayName="Move Rig Anchor To Transform", ToolTip="Interpolate the DampedTrack Anchor target of a Director-created GKit rig from its current resolved visual point to this absolute world target. Authored Position Offset is compensated at the start and applied once during evaluation. This changes only the Anchor target, not Aim Target or Composer, and does not write the rig Actor or final CameraComponent transform. Completed means target interpolation ended; damping may still be settling."))
 	static UGKitMoveCameraAsyncAction* MoveRigAnchorToTransform(UObject* WorldContextObject, FGuid CameraHandle,
 		FTransform WorldAnchorTransform, float Duration = 1.0f, EViewTargetBlendFunction Easing = VTBlend_Cubic,
 		float BlendExponent = 2.0f, APlayerController* PlayerController = nullptr);

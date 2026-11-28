@@ -14,6 +14,16 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogGKitCameraOperator, Log, All);
 
+namespace GKitCameraDebugGeometry
+{
+	constexpr float LocalAxisLength = 25.0f;
+	constexpr float LocalAxisGap = 5.0f;
+	constexpr float LongLineStart = 40.0f;
+	constexpr float LongLineMaxLength = 280.0f;
+	static_assert(LocalAxisLength + LocalAxisGap < LongLineStart,
+		"Long camera debug links must begin beyond the short local axes.");
+}
+
 namespace GKitCameraDiagnostics
 {
 #if !UE_BUILD_SHIPPING
@@ -137,7 +147,7 @@ void UGKitCameraOperatorComponent::BeginPlay()
 	ResolveReferences();
 	if (APawn* Pawn = Cast<APawn>(GetOwner()))
 		if (!bOwningControllerExplicit) OwningController = Cast<APlayerController>(Pawn->GetController());
-	SetComponentTickEnabled(bAutoEvaluate && !bDirectorEvaluationOwned);
+	SetComponentTickEnabled((bAutoEvaluate || HasDebugLayersEnabled()) && !bDirectorEvaluationOwned);
 	if (SpringArm.IsValid()) AcquireSpringArmEvaluationOwnership(SpringArm.Get());
 }
 
@@ -153,7 +163,13 @@ void UGKitCameraOperatorComponent::TickComponent(
 	const float DeltaTime, const ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
-	if (bAutoEvaluate && !bDirectorEvaluationOwned) Evaluate(DeltaTime);
+	if (bDirectorEvaluationOwned) return;
+	if (bAutoEvaluate) Evaluate(DeltaTime);
+	else if (HasDebugLayersEnabled())
+	{
+		ResolveReferences();
+		DrawDebugRig();
+	}
 }
 
 void UGKitCameraOperatorComponent::SetOwningController(APlayerController* Controller)
@@ -166,7 +182,9 @@ void UGKitCameraOperatorComponent::SetOwningController(APlayerController* Contro
 void UGKitCameraOperatorComponent::SetDirectorEvaluationEnabled(
 	const bool bEnabled, const bool bSuppressDebugWhenReleased)
 {
-	bDirectorDebugSuppressed = !bEnabled && bSuppressDebugWhenReleased;
+	// A released lease returns the component to standalone behavior, including its own
+	// requested diagnostics. Keep the parameter for native-call compatibility.
+	(void)bSuppressDebugWhenReleased;
 	if (bEnabled == bDirectorEvaluationOwned) return;
 	LogOperatorLifecycle(bEnabled ? TEXT("DirectorEvaluationLeaseAcquire") : TEXT("DirectorEvaluationLeaseRelease"), this);
 	if (bEnabled)
@@ -178,7 +196,9 @@ void UGKitCameraOperatorComponent::SetDirectorEvaluationEnabled(
 	else
 	{
 		bDirectorEvaluationOwned = false;
-		SetComponentTickEnabled(HasBegunPlay() ? bTickEnabledBeforeDirectorOwnership : bAutoEvaluate);
+		SetComponentTickEnabled(HasBegunPlay()
+			? (bTickEnabledBeforeDirectorOwnership || HasDebugLayersEnabled())
+			: (bAutoEvaluate || HasDebugLayersEnabled()));
 	}
 }
 
@@ -306,7 +326,8 @@ bool UGKitCameraOperatorComponent::ResolveReferences()
 
 	if (!bReferencesResolved)
 	{
-		if (bHadResolvedCameraReference && !bCameraReferenceRecoveryPending)
+		const bool bCameraReferenceConfigured = FResolvedComponentReference::HasConfiguredReference(CameraReference);
+		if ((bHadResolvedCameraReference || bCameraReferenceConfigured) && !bCameraReferenceRecoveryPending)
 		{
 			bCameraReferenceRecoveryPending = true;
 			CameraReferenceRecoveryExpiresFrame = GFrameCounter + 2;
@@ -341,6 +362,15 @@ bool UGKitCameraOperatorComponent::ResolveReferences()
 	{
 		bWarnedComposerMissingFocus = false;
 	}
+	const bool bLookAtFocusUnavailable = AimMode == EGKitCameraAimMode::LookAtFocus
+		&& (!Focus.IsValid() || !Focus->HasValidTrackingSource());
+	if (bLookAtFocusUnavailable && !bWarnedLookAtWithoutFocus)
+	{
+		UE_LOG(LogGKitCameraOperator, Warning,
+			TEXT("Camera Operator on %s uses Look At Tracked Aim Target but has no valid Aim Target source; authored rotation is used until the target resolves."),
+			*GetNameSafe(Owner));
+	}
+	bWarnedLookAtWithoutFocus = bLookAtFocusUnavailable;
 	const bool bExternalNativeControlRotation = SpringArm.IsValid()
 		&& SpringArm->bUsePawnControlRotation && !Cast<APawn>(Owner);
 	if (bExternalNativeControlRotation && !bWarnedExternalPawnControlRotation)
@@ -659,7 +689,9 @@ FRotator UGKitCameraOperatorComponent::GetLogicalLookRotation() const
 
 void UGKitCameraOperatorComponent::AddLookInput(const FVector2D DeltaDegrees)
 {
-	if (DeltaDegrees.ContainsNaN() || AimMode != EGKitCameraAimMode::Controlled) return;
+	const bool bAcceptsLook = AimMode == EGKitCameraAimMode::Controlled
+		|| (AimMode == EGKitCameraAimMode::LookAtFocus && UsesOperatorArmOrbit());
+	if (DeltaDegrees.ContainsNaN() || !bAcceptsLook) return;
 	if (!bHasLogicalRotation)
 	{
 		LogicalViewRotation = UsesOperatorArmOrbit()
@@ -839,7 +871,10 @@ void UGKitCameraOperatorComponent::Evaluate(const float DeltaTime, const bool bF
 			if (ConstraintsComposer->ComposeAim(Camera->GetComponentLocation(), Rotation,
 				Focus->GetResolvedWorldTransform().GetLocation(), Camera.Get(), DeltaTime, bSnap, Composed)) Rotation = Composed;
 		}
-		const bool bArmOwnsCameraOrientation = !bCompose && (UsesNativePawnControlRotationCamera()
+		const bool bLookAtTargetOwnsCameraOrientation = AimMode == EGKitCameraAimMode::LookAtFocus
+			&& !UsesNativePawnControlRotationCamera();
+		const bool bArmOwnsCameraOrientation = !bCompose && !bLookAtTargetOwnsCameraOrientation
+			&& (UsesNativePawnControlRotationCamera()
 			|| (SpringArm.IsValid() && (UsesOperatorArmOrbit()
 				|| AimMode == EGKitCameraAimMode::ControllerControlRotation
 				|| (UsesNativePawnControlRotationArm() && AimMode == EGKitCameraAimMode::InheritAuthored))));
@@ -858,7 +893,7 @@ void UGKitCameraOperatorComponent::Evaluate(const float DeltaTime, const bool bF
 
 void UGKitCameraOperatorComponent::DrawDebugRig() const
 {
-	if (bDirectorDebugSuppressed || !GetWorld()) return;
+	if (!GetWorld()) return;
 	if (bDrawAnchorDebug && Anchor.IsValid()) Anchor->DrawDebugTracking();
 	if (bDrawAimDebug && Focus.IsValid()) Focus->DrawDebugTracking();
 	if (bDrawSpringArmDebug && SpringArm.IsValid()) SpringArm->DrawDebugArm();
@@ -866,11 +901,13 @@ void UGKitCameraOperatorComponent::DrawDebugRig() const
 
 	const FVector CameraLocation = Camera->GetComponentLocation();
 	const FVector CameraForward = Camera->GetForwardVector();
+	const FVector CameraUp = Camera->GetUpVector();
+	UWorld* World = GetWorld();
 	if (bDrawDebug)
 	{
-		DrawDebugPoint(GetWorld(), CameraLocation, 10.0f, FColor::White, false, 0.0f);
-		DrawDebugDirectionalArrow(GetWorld(), CameraLocation, CameraLocation + CameraForward * 70.0f,
-			9.0f, FColor::White, false, 0.0f, 0, 1.25f);
+		DrawDebugPoint(World, CameraLocation, 6.0f, FColor::White, false, 0.0f);
+		DrawDebugDirectionalArrow(World, CameraLocation, CameraLocation + CameraForward * GKitCameraDebugGeometry::LocalAxisLength,
+			4.0f, FColor::White, false, 0.0f, 0, 1.0f);
 	}
 	if (bDrawAimDebug && Focus.IsValid() && Focus->HasValidTrackingSource())
 	{
@@ -878,20 +915,48 @@ void UGKitCameraOperatorComponent::DrawDebugRig() const
 		const FVector AimDelta = AimTargetLocation - CameraLocation;
 		const FVector AimDirection = AimDelta.GetSafeNormal();
 		const float AimDistance = AimDelta.Size();
-		const float DisplayLength = FMath::Min(AimDistance, 400.0f);
-		const FVector AimEnd = CameraLocation + AimDirection * DisplayLength;
-		DrawDebugDirectionalArrow(GetWorld(), CameraLocation, AimEnd, 8.0f,
-			FColor(255, 0, 255), false, 0.0f, 0, 1.25f);
-		if (AimDistance > 400.0f)
-			DrawDebugString(GetWorld(), AimEnd, FString::Printf(TEXT("Aim Target %.0f cm"), AimDistance),
+		DrawDebugPoint(World, AimTargetLocation, 6.0f, FColor(255, 0, 255), false, 0.0f);
+		if (AimDistance > GKitCameraDebugGeometry::LongLineStart)
+		{
+			const float DisplayLength = FMath::Min(AimDistance - GKitCameraDebugGeometry::LongLineStart,
+				GKitCameraDebugGeometry::LongLineMaxLength);
+			const FVector LineOffset = CameraUp * 3.0f;
+			const FVector LongStart = CameraLocation + AimDirection * GKitCameraDebugGeometry::LongLineStart + LineOffset;
+			const FVector AimEnd = LongStart + AimDirection * DisplayLength;
+			DrawDebugDirectionalArrow(World, LongStart, AimEnd, 3.0f,
+				FColor(255, 0, 255), false, 0.0f, 0, 0.0f);
+			DrawDebugString(World, AimEnd, FString::Printf(TEXT("Aim %.0f cm"), AimDistance),
 				nullptr, FColor(255, 0, 255), 0.0f, true);
+		}
 	}
 	if (bDrawControllerDebug && OwningController.IsValid())
 	{
 		const FVector ControlDirection = OwningController->GetControlRotation().Vector();
-		DrawDebugDirectionalArrow(GetWorld(), CameraLocation, CameraLocation + ControlDirection * 70.0f,
-			8.0f, FColor::Cyan, false, 0.0f, 0, 1.25f);
+		const FVector ControllerOrigin = CameraLocation - CameraUp * 3.0f;
+		DrawDebugDirectionalArrow(World, ControllerOrigin,
+			ControllerOrigin + ControlDirection * GKitCameraDebugGeometry::LocalAxisLength,
+			4.0f, FColor::Cyan, false, 0.0f, 0, 1.0f);
 	}
+}
+
+void UGKitCameraOperatorComponent::SetDebugLayers(const bool bDrawRig, const bool bDrawAnchor,
+	const bool bDrawAim, const bool bDrawSpringArm, const bool bDrawController, const bool bDrawComposer)
+{
+	bDrawDebug = bDrawRig;
+	bDrawAnchorDebug = bDrawAnchor;
+	bDrawAimDebug = bDrawAim;
+	bDrawSpringArmDebug = bDrawSpringArm;
+	bDrawControllerDebug = bDrawController;
+	ResolveReferences();
+	if (ConstraintsComposer.IsValid()) ConstraintsComposer->bDrawDebug = bDrawComposer;
+	if (!bDirectorEvaluationOwned)
+		SetComponentTickEnabled(bAutoEvaluate || HasDebugLayersEnabled());
+}
+
+bool UGKitCameraOperatorComponent::HasDebugLayersEnabled() const
+{
+	return bDrawDebug || bDrawAnchorDebug || bDrawAimDebug || bDrawSpringArmDebug
+		|| bDrawControllerDebug || (ConstraintsComposer.IsValid() && ConstraintsComposer->bDrawDebug);
 }
 
 void UGKitCameraOperatorComponent::SetCollisionIgnoredActor(AActor* Actor)

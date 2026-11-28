@@ -34,7 +34,7 @@ public:
 	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Shot", meta=(ToolTip="The request could not be started; no Activated or other terminal output will follow."))
 	FGKitCameraAsyncFailed Failed;
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Shot", meta=(BlueprintInternalUseOnly="true", WorldContext="WorldContextObject", AutoCreateRefTerm="Options", AdvancedDisplay="bBlockCameraInput,bBlockGameplayInput,bBlockInteractionInput,PlayerController", DisplayName="Play Camera Shot", ToolTip="Play one Camera Shot asynchronously through the local GKit Camera Director. Activated fires after the shot owns the visible view; Completed follows visible Hold Duration. Optional input blocks are owned by this async action and released on every terminal path."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Shot", meta=(BlueprintInternalUseOnly="true", WorldContext="WorldContextObject", AutoCreateRefTerm="Options", AdvancedDisplay="bBlockCameraInput,bBlockGameplayInput,bBlockInteractionInput,PlayerController", DisplayName="Play Camera Shot (Async)", ToolTip="Submit one Shot request to the local GKit Camera Director. The node exposes Activated, Completed, Stopped, Interrupted and Failed; it has no separate Started output. Submission is not activation: Activated fires after entry transition and visible ViewTarget ownership. Hold Duration counts only while this Shot owns the visible view; terminal events follow request release and its Exit Transition. Optional input blocks are owned here and released on every terminal path."))
 	static UGKitPlayCameraShotAsyncAction* PlayCameraShotAsync(UObject* WorldContextObject,
 		const FGKitCameraShotOptions& Options,
 		bool bBlockCameraInput = false, bool bBlockGameplayInput = false, bool bBlockInteractionInput = false,
@@ -116,11 +116,12 @@ public:
 	UPROPERTY(BlueprintAssignable, Category="GKit|Camera|Cinematic", meta=(ToolTip="The session could not be prepared; no Started or other terminal output will follow."))
 	FGKitCameraAsyncFailed Failed;
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic", meta=(BlueprintInternalUseOnly="true", WorldContext="WorldContextObject", AutoCreateRefTerm="Options", AdvancedDisplay="bBlockCameraInput,bBlockGameplayInput,bBlockInteractionInput,bEnableCinematicSkipInput,PlayerController", DisplayName="Play Cinematic", ToolTip="Play a Level Sequence asynchronously using the Director's single cinematic session. Camera Cuts own ViewTarget; exit returns to the underlying request. Optional input blocks and Skip mapping are coordinated by this async action, not the Director."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic", meta=(BlueprintInternalUseOnly="true", WorldContext="WorldContextObject", AutoCreateRefTerm="Options", AdvancedDisplay="bBlockCameraInput,bBlockGameplayInput,bBlockInteractionInput,PlayerController", DisplayName="Play Cinematic", ToolTip="Submit one Level Sequence session through the Director. Camera Cuts own ViewTarget and Exit Transition returns to the underlying request. Allow Skip in Cinematic Options permits programmatic Skip; Optional Enable Cinematic Skip Input additionally routes the existing InputProfile Skip Action to this session. When automatic routing is off, Skip can still be called by Blueprint. No camera-specific Input Action or Mapping Context is created."))
 	static UGKitPlayCinematicAsyncAction* PlayCinematicAsync(UObject* WorldContextObject,
 		const FGKitCinematicOptions& Options,
 		bool bBlockCameraInput = false, bool bBlockGameplayInput = false, bool bBlockInteractionInput = false,
-		bool bEnableCinematicSkipInput = false, APlayerController* PlayerController = nullptr);
+		UPARAM(DisplayName="Enable Cinematic Skip Input") bool bEnableCinematicSkipInput = false,
+		UPARAM(DisplayName="Player Controller") APlayerController* PlayerController = nullptr);
 
 	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic", meta=(ToolTip="Return this async session's GUID for handle-based Director functions."))
 	FGuid GetSessionHandle() const { return SessionHandle; }

@@ -9,6 +9,22 @@ class AController;
 class APlayerCameraManager;
 class APlayerController;
 class APawn;
+class UGKitCameraOperatorComponent;
+class UGKitInputRouterComponent;
+
+USTRUCT(BlueprintType)
+struct GAMEKITFRAMEWORK_API FGKitInteractiveCameraHandle
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category="GKit|Camera|Interactive")
+	FGuid CameraRequestHandle;
+
+	UPROPERTY(BlueprintReadOnly, Category="GKit|Camera|Interactive")
+	FGuid InputRouteHandle;
+
+	bool IsValid() const { return CameraRequestHandle.IsValid() && InputRouteHandle.IsValid(); }
+};
 
 /** Blueprint facade for the local player's single Camera Director and request stack. */
 UCLASS()
@@ -19,11 +35,27 @@ public:
 	UFUNCTION(BlueprintPure, Category="GKit|Camera")
 	static APlayerCameraManager* GetPlayerCameraManagerForController(AController* Controller);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Activation,Transition", AdvancedDisplay="PlayerController"))
+	UFUNCTION(BlueprintPure, Category="GKit|Input", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController", DisplayName="Get GKit Input Router", ToolTip="Find the existing Input Router component on the optional local PlayerController, or resolve the single local player from World Context. Optional Player Controller selects the local player explicitly. This function never creates a component; returns None when no unique local router exists."))
+	static UGKitInputRouterComponent* GetGKitInputRouter(UObject* WorldContextObject, APlayerController* PlayerController = nullptr);
+
+	UFUNCTION(BlueprintPure, Category="GKit|Camera", meta=(DisplayName="Get Camera Operator From Actor", ToolTip="Find the Actor's existing Camera Operator without creating components. Returns None when the Actor has no Operator or has more than one; ambiguous Operators are reported as an error."))
+	static UGKitCameraOperatorComponent* GetCameraOperatorFromActor(AActor* Actor);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Interactive", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Transition,Activation", AdvancedDisplay="ScopeOwner,PlayerController", DisplayName="Begin Interactive Camera", ToolTip="Required Camera Source must be an existing Actor with exactly one resolved GKit Camera Operator and Camera Component; this operation does not spawn a camera. Optional Transition inherits Director defaults when Blend Time is negative. Optional Activation keeps the source's current Anchor/Aim targets by default. Optional Scope Owner owns the temporary Look/Zoom route and defaults to the calling Actor or World Context. Actor-owned scopes release both their input route and camera request at EndPlay. Adds one Director view request, then routes Look and Zoom to its Operator. On failure, no request or route remains."))
+	static bool BeginInteractiveCamera(UObject* WorldContextObject, AActor* CameraSource,
+		const FGKitCameraTransition& Transition, const FGKitCameraActivation& Activation,
+		FGKitInteractiveCameraHandle& InteractiveHandle, FString& FailureReason,
+		UObject* ScopeOwner = nullptr, APlayerController* PlayerController = nullptr);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Interactive", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Transition", AdvancedDisplay="PlayerController", DisplayName="End Interactive Camera", ToolTip="Release both handles owned by this interactive-camera operation: its input route and Director request. Optional Transition controls the return blend and defaults to Director settings. Safe to call repeatedly; an already-ended route or request is ignored."))
+	static bool EndInteractiveCamera(UObject* WorldContextObject, const FGKitInteractiveCameraHandle& InteractiveHandle,
+		const FGKitCameraTransition& Transition, APlayerController* PlayerController = nullptr);
+
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Activation,Transition", AdvancedDisplay="PlayerController", DisplayName="Use Camera (Add View Request)", ToolTip="Required existing Camera Source Actor and its owned Camera Component. This does not spawn an Actor; it adds one request to the Director stack and may change ViewTarget using Transition. Optional Activation keeps existing Anchor/Aim targets by default. Release the returned request handle to restore the underlying view; an Actor source ending play also invalidates its request."))
 	static FGuid UseCamera(UObject* WorldContextObject, AActor* Source, UCameraComponent* Camera,
 		const FGKitCameraActivation& Activation, const FGKitCameraTransition& Transition, APlayerController* PlayerController = nullptr);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Activation,Transition", AdvancedDisplay="PlayerController", DisplayName="Create & Activate Camera Rig", ToolTip="Spawn the selected Rig Class (or Default Cinematic Rig Class when omitted) at the possessed Pawn's world location, or world origin without a Pawn, using identity world rotation. Initialize the Operator from the current Pawn/Controller and the rig's authored Anchor and Initial Camera Orientation, apply Activation, and submit an active Director request. The Anchor and continuous Camera Orientation Source may subsequently move or rotate the camera. Transition may change ViewTarget; this does not use Fallback Gameplay Rig Class."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Activation,Transition", AdvancedDisplay="PlayerController", DisplayName="Create & Activate Camera Rig", ToolTip="Spawn the selected Rig Class (or Default Cinematic Rig Class when omitted) at the possessed Pawn's world location, or world origin without a Pawn, using identity world rotation. If neither class is configured, this returns an invalid handle. Initialize the Operator from the current Pawn/Controller and the rig's authored Anchor and Initial Camera Orientation, apply Activation, and submit an active Director request. The Anchor and continuous Camera Orientation Source may subsequently move or rotate the camera. Transition may change ViewTarget; this does not use Fallback Gameplay Rig Class."))
 	static FGuid CreateCamera(UObject* WorldContextObject, TSubclassOf<AActor> RigClass,
 		const FGKitCameraActivation& Activation, const FGKitCameraTransition& Transition, APlayerController* PlayerController = nullptr);
 
@@ -31,11 +63,11 @@ public:
 	static FGuid CreateCameraAtTransform(UObject* WorldContextObject, FTransform WorldCameraTransform,
 		APlayerController* PlayerController = nullptr);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController", DisplayName="Spawn Camera Rig (Inactive)", ToolTip="Spawn the explicit Rig Class, or Default Cinematic Rig Class when omitted, at Initial Transform. Returns an inactive Camera Handle and does not change ViewTarget; call Blend To Camera to activate it. Never uses Fallback Gameplay Rig Class."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController", DisplayName="Spawn Camera Rig (Inactive)", ToolTip="Spawn the explicit Rig Class, or Default Cinematic Rig Class when omitted, at Initial Transform. If neither class is configured, this returns an invalid handle. A successful call returns an inactive Camera Handle and does not change ViewTarget; call Blend To Camera to activate it. Never uses Fallback Gameplay Rig Class."))
 	static FGuid CreateCameraFromRig(UObject* WorldContextObject, TSubclassOf<AActor> RigClass,
 		FTransform InitialTransform, APlayerController* PlayerController = nullptr);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController", DisplayName="Spawn Default Cinematic Rig (Inactive)", ToolTip="Spawn Default Cinematic Rig Class at Initial Transform and return an inactive Camera Handle. This does not change ViewTarget; call Blend To Camera to activate it."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Create", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController", DisplayName="Spawn Default Cinematic Rig (Inactive)", ToolTip="Spawn the configured Default Cinematic Rig Class at Initial Transform. If no class is configured, this returns an invalid handle. A successful call returns an inactive Camera Handle and does not change ViewTarget; call Blend To Camera to activate it."))
 	static FGuid CreateDefaultCinematicCamera(UObject* WorldContextObject, FTransform InitialTransform,
 		APlayerController* PlayerController = nullptr);
 
@@ -67,18 +99,18 @@ public:
 	static FGuid RequestPawnView(UObject* WorldContextObject, APawn* Pawn,
 		const FGKitCameraActivation& Activation, const FGKitCameraTransition& Transition, APlayerController* PlayerController = nullptr);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Transition", AdvancedDisplay="PlayerController", DisplayName="Temporal View To Target", ToolTip="Target accepts either an Actor or Scene Component. The active rig is reused when safe; Release Camera restores the underlying request's target."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Transition", AdvancedDisplay="PlayerController", DisplayName="Request Temporary View To Target", ToolTip="Required Actor or Scene Component target. The Director reuses the active GKit rig when it has an Anchor, otherwise it asks to spawn Default Cinematic Rig Class; if no class is configured, the request fails. Optional Transition inherits Director defaults when unspecified. Release the returned handle to restore the underlying view."))
 	static FGuid RequestTemporaryViewToTarget(UObject* WorldContextObject, UPARAM(DisplayName="Target (Actor or Component)") UObject* Target,
 		const FGKitCameraTransition& Transition, APlayerController* PlayerController = nullptr);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Transition", AdvancedDisplay="PlayerController", DisplayName="Temporal View To Transform", ToolTip="The world transform is a tracking target, not the camera's absolute world transform."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Transition", AdvancedDisplay="PlayerController", DisplayName="Request Temporary View To Transform", ToolTip="Required world transform used as an Anchor target, not the camera's absolute world transform. The Director reuses the active GKit rig when it has an Anchor, otherwise it asks to spawn Default Cinematic Rig Class; if no class is configured, the request fails. Optional Transition inherits Director defaults when unspecified; release the returned handle to restore the underlying view."))
 	static FGuid RequestTemporaryViewToTransform(UObject* WorldContextObject, FTransform WorldTransform,
 		const FGKitCameraTransition& Transition, APlayerController* PlayerController = nullptr);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Transition", AdvancedDisplay="PlayerController"))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Request", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Transition", AdvancedDisplay="PlayerController", ToolTip="Required handle returned by a Director view request, Shot, or created camera. Release removes only that request and applies Transition/Return Mode to reveal the underlying view. The request's owned temporary Actor is destroyed after it is no longer in use."))
 	static bool ReleaseCamera(UObject* WorldContextObject, FGuid Handle, const FGKitCameraTransition& Transition, APlayerController* PlayerController = nullptr, EGKitCameraReturnMode ReturnMode = EGKitCameraReturnMode::Resume);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Shot", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Options", AdvancedDisplay="PlayerController", ToolTip="Submit one short camera shot to the existing Director request stack and return its handle."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Shot", meta=(WorldContext="WorldContextObject", AutoCreateRefTerm="Options", AdvancedDisplay="PlayerController", DisplayName="Add Shot To Stack", ToolTip="Submit one Shot request to the existing Director stack and return its handle. This synchronous operation has no async completion delegates; use Play Camera Shot (Async) for Activated/Completed/Stopped/Interrupted/Failed outputs."))
 	static FGuid PlayCameraShot(UObject* WorldContextObject, const FGKitCameraShotOptions& Options, APlayerController* PlayerController = nullptr);
 
 	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Shot", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController", ToolTip="Stop the specified shot handle and apply its authored Exit Transition and Return Mode."))
@@ -123,7 +155,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category="GKit|Camera|External", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController"))
 	static bool EndExternalCameraControl(UObject* WorldContextObject, int64 Token, APlayerController* PlayerController = nullptr, EGKitCameraReturnMode ReturnMode = EGKitCameraReturnMode::Resume);
 
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController", ToolTip="Play one Cinematic Cue as the Director's active session and return its session handle."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController", ToolTip="Required existing Cinematic Cue component. Starts one session through the Director and returns its session handle; does not spawn a Cue or create another camera stack."))
 	static FGuid PlayCinematicCue(UObject* WorldContextObject, UGKitCinematicCueComponent* Cue, APlayerController* PlayerController = nullptr);
 
 	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Cinematic", meta=(WorldContext="WorldContextObject", AdvancedDisplay="PlayerController", ToolTip="Cancel the specified cinematic session. This does not skip to the end or commit gameplay outcome."))

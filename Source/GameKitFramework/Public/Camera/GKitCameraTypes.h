@@ -111,7 +111,7 @@ enum class EGKitCameraAimMode : uint8
 {
 	InheritAuthored UMETA(DisplayName="Use Authored Camera Rotation", ToolTip="Use the authored camera hierarchy orientation each Operator evaluation. Constraints Composer may adjust the final Camera Component orientation. This does not read or write Controller Control Rotation."),
 	Controlled UMETA(DisplayName="Use Rig Look Input", ToolTip="Accept Look deltas on the Camera Operator. An Override SpringArm receives orbit rotation; without that arm the Operator writes Camera Component orientation. This does not write Controller Control Rotation."),
-	LookAtFocus UMETA(DisplayName="Look At Tracked Aim Target", ToolTip="Use the Operator's separate Aim Target tracking component as the continuous aim direction. It does not position the Anchor or change Controller Control Rotation."),
+	LookAtFocus UMETA(DisplayName="Look At Tracked Aim Target", ToolTip="Use the Operator's separate Aim Target tracking component as the continuous final camera orientation. An Override SpringArm may independently control orbit position, arm length and collision while the CameraComponent keeps looking at the Aim Target. Active GKit Rig Look input can orbit that arm. It does not position the Anchor or change Controller Control Rotation."),
 	ControllerControlRotation UMETA(DisplayName="Read PlayerController ControlRotation", ToolTip="Read the owning local PlayerController Control Rotation as this rig's base orientation during evaluation. The Operator never writes this value back to the Controller.")
 };
 
@@ -136,7 +136,7 @@ UENUM(BlueprintType)
 enum class EGKitArmRotationMode : uint8
 {
 	Inherit UMETA(DisplayName="Inherit Attached Rotation", ToolTip="SpringArm keeps its authored relative rotation and applies its native parent/controller inheritance flags. Camera Operator does not write orbit rotation to this arm."),
-	Override UMETA(DisplayName="Camera Operator Override", ToolTip="Camera Operator writes this SpringArm's relative orbit rotation from Look input when Camera Orientation Source is Use Rig Look Input. Native Pawn Control Rotation takes precedence. Anchor Rotation Binding is independent.")
+	Override UMETA(DisplayName="Camera Operator Override", ToolTip="Camera Operator writes this SpringArm's relative orbit rotation from Look input when Camera Orientation Source is Use Rig Look Input, or Look At Tracked Aim Target. With Look At Aim Target the arm controls orbit position while the CameraComponent independently points at the Aim Target. Native Pawn Control Rotation takes precedence. Anchor Rotation Binding is independent.")
 };
 
 /** One optional ViewTarget transition. A negative BlendTime inherits Director defaults; zero cuts. */
@@ -260,31 +260,31 @@ struct GAMEKITFRAMEWORK_API FGKitCameraShotOptions
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Use an existing camera source Actor. Leave empty when using Rig Class."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Optional existing Camera Source Actor. Required when Rig Class is empty; leave empty when spawning a temporary rig. The Actor must provide a resolvable Camera Component."))
 	TObjectPtr<AActor> CameraSource = nullptr;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Optional Camera Component on Camera Source. Leave empty to resolve the source's authored Operator camera."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Optional Camera Component owned by Camera Source. Leave empty to resolve that Actor's Camera Operator camera; this does not spawn or move the component."))
 	TObjectPtr<UCameraComponent> CameraComponent = nullptr;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Spawn a temporary camera rig when no existing Camera Source is selected."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Optional rig class to spawn when Camera Source is empty. If both are empty, the Director's Default Cinematic Rig Class is used; the spawned actor is owned and released with this Shot."))
 	TSubclassOf<AActor> RigClass;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Transition into this shot using the Camera Director's normal ViewTarget blend."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Optional ViewTarget transition after the request is submitted. Negative Blend Time uses Director defaults; this does not change rig tracking response."))
 	FGKitCameraTransition EntryTransition;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(EditCondition="!bHoldUntilReleased", EditConditionHides, ClampMin="0.01", Units="s", ToolTip="Positive duration before this shot releases automatically. Used only when Hold Until Released is disabled."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(EditCondition="!bHoldUntilReleased", EditConditionHides, ClampMin="0.01", Units="s", ToolTip="Required positive visible hold duration when Hold Until Released is off. Countdown begins after entry transition and pauses while another request or Sequencer owns the view; expiry releases this request."))
 	float HoldDuration = 2.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Keep this shot active until Stop Camera Shot or Release Camera is called."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Optional indefinite hold. When enabled, Hold Duration is ignored and the Shot remains until its request is stopped or released."))
 	bool bHoldUntilReleased = false;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Transition back to the request underneath this shot when it ends."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Optional return transition when this Shot request is released by completion, Stop, or interruption. Negative Blend Time uses Director defaults."))
 	FGKitCameraTransition ExitTransition;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Resume restores this request's logical view state while following current target locations. Reinitialize calculates a new initial state from the current Pawn, Controller and targets."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Return behavior for the underlying rig after this Shot releases. Resume restores saved logical view state while following current targets; Reinitialize derives fresh transient state from current Pawn, Controller and targets."))
 	EGKitCameraReturnMode ReturnMode = EGKitCameraReturnMode::Resume;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Optional Keep/Set/Clear changes to the selected rig's Anchor and Aim Target."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Camera Shot", meta=(ToolTip="Optional Keep/Set/Clear changes to the selected rig's Anchor and separate Aim Target. Unspecified actions keep their current targets; this does not alter the Shot's hold or return state."))
 	FGKitCameraActivation Activation;
 };
 
@@ -294,28 +294,28 @@ struct GAMEKITFRAMEWORK_API FGKitCinematicOptions
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Source", meta=(ToolTip="Sequence asset to instantiate for this session. Use either this asset or Existing Sequence Actor, not both."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Source", meta=(ToolTip="Optional Level Sequence asset to instantiate for this session. Required when Existing Sequence Actor is empty; do not set both. Director owns and destroys the spawned Sequence Actor after session cleanup."))
 	TObjectPtr<ULevelSequence> SequenceAsset = nullptr;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Source", meta=(ToolTip="Placed LevelSequenceActor to play. Use either this Actor or Sequence Asset, not both."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Source", meta=(ToolTip="Optional existing LevelSequenceActor to play. Required when Sequence Asset is empty; do not set both. Director restores its binding/playback state when the session ends and does not destroy this placed Actor."))
 	TObjectPtr<ALevelSequenceActor> ExistingSequenceActor = nullptr;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Playback", meta=(ToolTip="Start at the first frame for each session. When disabled, playback starts at the actor's current cursor."))
 	bool bStartFromBeginning = true;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Playback", meta=(ToolTip="Allow Skip to apply the Sequence visual end state. This does not guarantee every intermediate gameplay event executes."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Playback", meta=(ToolTip="Allow Skip to apply the Sequence visual end state. This permits programmatic Skip; automatic InputProfile Skip Action routing is controlled separately by Enable Cinematic Skip Input. Intermediate gameplay events are not guaranteed on Skip."))
 	bool bAllowSkip = true;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Return", meta=(ToolTip="Resume restores logical rig state while tracking current targets; Reinitialize recalculates from current Pawn, Controller and targets."))
 	EGKitCameraReturnMode ReturnMode = EGKitCameraReturnMode::Resume;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Return", meta=(ToolTip="Transition back to the Director's underlying request. Sequence entry is a Camera Cut because Camera Cuts can take over ViewTarget."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Return", meta=(ToolTip="Optional transition from the Sequence's final Camera Cut back to the underlying Director request. Sequence entry remains a Cut because Camera Cuts can take over ViewTarget; negative Blend Time uses Director defaults."))
 	FGKitCameraTransition ExitTransition;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Bindings", meta=(ToolTip="Optional runtime role assignments. Tags must be unique and identify exactly one Sequencer Object Binding."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Bindings", meta=(ToolTip="Optional runtime Actor role assignments for tagged Sequence bindings. Tags must be unique and identify exactly one Sequencer Object Binding; Director restores previous binding overrides at session end."))
 	TArray<FGKitCinematicBinding> RuntimeBindings;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Gameplay", meta=(ToolTip="Broadcast one explicit gameplay commit before completion only for Finished or Skipped. Stop and interruption never commit."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Cinematic|Gameplay", meta=(ToolTip="Optional one-time gameplay commit before terminal output on Finished or Skipped only. Stop and interruption never commit; this does not guarantee intermediate Timeline events on Skip."))
 	bool bCommitGameplayOutcomeOnFinishedOrSkipped = false;
 };
 

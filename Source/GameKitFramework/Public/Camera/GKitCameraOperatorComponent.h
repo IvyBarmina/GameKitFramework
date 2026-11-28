@@ -39,7 +39,7 @@ public:
 	void Evaluate(float DeltaTime, bool bForceSnap = false);
 	bool ApplyActivation(const FGKitCameraActivation& Activation, bool bSnap = false);
 	FGKitCameraActivation CaptureActivation() const;
-	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Operator", meta=(ToolTip="Apply one angular Look delta in degrees. The Input Router already applies sensitivity, inversion and gamepad frame DeltaTime."))
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Operator", meta=(ToolTip="Apply one angular Look delta in degrees. The Input Router already applies sensitivity, inversion and gamepad frame DeltaTime. Accepted by Controlled, or by Look At Tracked Aim Target while this rig uses SpringArm Override orbit; other orientation sources ignore manual Look."))
 	void AddLookInput(FVector2D DeltaDegrees);
 	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Operator", meta=(ToolTip="Apply one normalized Zoom axis value to this rig's SpringArm."))
 	void AddZoomInput(float Axis);
@@ -129,7 +129,16 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="GKit Camera|Debug", meta=(DisplayName="Draw Controller", ToolTip="Draw a short arrow for the owning PlayerController Control Rotation at the camera. This reads Control Rotation and never writes it."))
 	bool bDrawControllerDebug = false;
 
+	UFUNCTION(BlueprintCallable, Category="GKit|Camera|Debug", meta=(DisplayName="Set Camera Debug Layers", ToolTip="Set the existing rig, Anchor, Aim, Spring Arm, Controller and Composer debug flags at runtime without editing Details or reconstructing Blueprint components. Display only; camera evaluation and requests are unchanged."))
+	void SetDebugLayers(UPARAM(DisplayName="Draw Rig") bool bDrawRig,
+		UPARAM(DisplayName="Draw Anchor") bool bDrawAnchor,
+		UPARAM(DisplayName="Draw Aim") bool bDrawAim,
+		UPARAM(DisplayName="Draw Spring Arm") bool bDrawSpringArm,
+		UPARAM(DisplayName="Draw Controller") bool bDrawController,
+		UPARAM(DisplayName="Draw Composer") bool bDrawComposer);
+
 private:
+	bool HasDebugLayersEnabled() const;
 	void ApplyTarget(UGKitCameraTrackingComponent* Track, EGKitCameraTargetAction Action,
 		const FGKitCameraTarget& Target, bool bSnap);
 	FGKitCameraTarget CaptureTarget(const UGKitCameraTrackingComponent* Track,
@@ -199,7 +208,6 @@ private:
 	bool bSnapPending = true;
 	bool bReferencesResolved = false;
 	bool bReferenceCacheInitialized = false;
-	bool bDirectorDebugSuppressed = false;
 	bool bWarnedMissingCameraReference = false;
 	bool bHadResolvedCameraReference = false;
 	bool bCameraReferenceRecoveryPending = false;
@@ -212,6 +220,7 @@ private:
 	bool bAuthoredCameraCaptured = false;
 	bool bWarnedComposerMissingFocus = false;
 	bool bWarnedComposerFocusWithoutSource = false;
+	bool bWarnedLookAtWithoutFocus = false;
 	bool bWarnedMissingController = false;
 	bool bWarnedExternalPawnControlRotation = false;
 	bool bWarnedNativeArmConflict = false;

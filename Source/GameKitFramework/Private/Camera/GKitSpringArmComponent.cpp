@@ -106,23 +106,26 @@ void UGKitSpringArmComponent::DrawDebugArm() const
 	const FVector Pivot = GetComponentLocation() + GetTargetRotation().RotateVector(EffectiveTargetOffset);
 	const FVector UnobstructedCamera = GetUnfixedCameraPosition();
 	const FVector ResolvedCamera = GetSocketLocation(USpringArmComponent::SocketName);
-	DrawDebugPoint(World, Pivot, 10.0f, FColor::Blue, false, 0.0f);
-	DrawDebugPoint(World, UnobstructedCamera, 8.0f, FColor(255, 128, 0), false, 0.0f);
-	DrawDebugPoint(World, ResolvedCamera, 10.0f, FColor::Cyan, false, 0.0f);
-	const auto DrawCappedConnector = [World](const FVector& Start, const FVector& End, const FColor& Color, const float Thickness)
+	DrawDebugPoint(World, Pivot, 6.0f, FColor::Blue, false, 0.0f);
+	DrawDebugPoint(World, UnobstructedCamera, 5.0f, FColor(255, 128, 0), false, 0.0f);
+	DrawDebugPoint(World, ResolvedCamera, 6.0f, FColor::Cyan, false, 0.0f);
+	const auto DrawCappedConnector = [World](const FVector& Start, const FVector& End,
+		const FColor& Color, const float HeightOffset)
 	{
 		const FVector Delta = End - Start;
 		const float Distance = Delta.Size();
-		const FVector DisplayEnd = Start + Delta.GetSafeNormal() * FMath::Min(Distance, 500.0f);
-		DrawDebugLine(World, Start, DisplayEnd, Color, false, 0.0f, 0, Thickness);
-		if (Distance > 500.0f)
+		const FVector Offset(0.0f, 0.0f, HeightOffset);
+		const FVector DisplayStart = Start + Offset;
+		const FVector DisplayEnd = DisplayStart + Delta.GetSafeNormal() * FMath::Min(Distance, 350.0f);
+		DrawDebugLine(World, DisplayStart, DisplayEnd, Color, false, 0.0f, 0, 0.0f);
+		if (Distance > 350.0f)
 			DrawDebugString(World, DisplayEnd, FString::Printf(TEXT("Arm %.0f cm"), Distance), nullptr, Color, 0.0f, true);
 	};
-	DrawCappedConnector(Pivot, UnobstructedCamera, FColor(255, 128, 0), 1.25f);
-	DrawCappedConnector(Pivot, ResolvedCamera, FColor::Cyan, 1.5f);
+	DrawCappedConnector(Pivot, UnobstructedCamera, FColor(255, 128, 0), 2.0f);
+	DrawCappedConnector(Pivot, ResolvedCamera, FColor::Cyan, 4.0f);
 	if (!UnobstructedCamera.Equals(ResolvedCamera, 1.0f))
 	{
-		DrawCappedConnector(UnobstructedCamera, ResolvedCamera, FColor::Red, 1.5f);
+		DrawCappedConnector(UnobstructedCamera, ResolvedCamera, FColor::Red, 6.0f);
 	}
 }
 
