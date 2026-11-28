@@ -30,7 +30,7 @@
 		{
 			"Name": "GameKitFramework",
 			"Type": "Runtime",
-			"LoadingPhase": "Default"
+			"LoadingPhase": "PreDefault"
 		},
 		{
 			"Name": "GameKitFrameworkEditor",
