@@ -312,6 +312,8 @@ bool UGKitCameraOperatorComponent::ResolveReferences()
 	if (bSpringArmChanged)
 	{
 		DesiredArmLength = -1.0f;
+		DesiredSpringArmRelativeRotation = SpringArm.IsValid() ? SpringArm->GetRelativeRotation() : FRotator::ZeroRotator;
+		bHasDesiredSpringArmRelativeRotation = false;
 		if (HasBegunPlay() && SpringArm.IsValid()) AcquireSpringArmEvaluationOwnership(SpringArm.Get());
 	}
 	if (bAnchorChanged && Anchor.IsValid()) Anchor->SnapToTarget();
@@ -433,6 +435,49 @@ bool UGKitCameraOperatorComponent::UsesOperatorArmOrbit() const
 {
 	return SpringArm.IsValid() && SpringArm->ArmRotationMode == EGKitArmRotationMode::Override
 		&& !UsesNativePawnControlRotationArm();
+}
+
+void UGKitCameraOperatorComponent::SetSpringArmRotationTarget(const FRotator& Rotation, const bool bSnap)
+{
+	if (!SpringArm.IsValid() || Rotation.ContainsNaN()) return;
+
+	const FRotator Target = Rotation.GetNormalized();
+	const float InterpolationSpeed = FMath::IsFinite(SpringArm->RotationInterpolationSpeed)
+		? FMath::Max(0.0f, SpringArm->RotationInterpolationSpeed) : 0.0f;
+	if (bSnap || InterpolationSpeed <= 0.0f)
+	{
+		SpringArm->SetRelativeRotation(Target);
+		DesiredSpringArmRelativeRotation = Target;
+		bHasDesiredSpringArmRelativeRotation = false;
+		return;
+	}
+
+	DesiredSpringArmRelativeRotation = Target;
+	bHasDesiredSpringArmRelativeRotation = true;
+}
+
+void UGKitCameraOperatorComponent::UpdateSpringArmRotation(const float DeltaTime, const bool bSnap)
+{
+	if (!SpringArm.IsValid() || !bHasDesiredSpringArmRelativeRotation) return;
+
+	const float InterpolationSpeed = FMath::IsFinite(SpringArm->RotationInterpolationSpeed)
+		? FMath::Max(0.0f, SpringArm->RotationInterpolationSpeed) : 0.0f;
+	if (bSnap || InterpolationSpeed <= 0.0f)
+	{
+		SpringArm->SetRelativeRotation(DesiredSpringArmRelativeRotation);
+		bHasDesiredSpringArmRelativeRotation = false;
+		return;
+	}
+
+	const FRotator InterpolatedRotation = FMath::RInterpTo(
+		SpringArm->GetRelativeRotation(), DesiredSpringArmRelativeRotation,
+		FMath::Max(0.0f, DeltaTime), InterpolationSpeed);
+	SpringArm->SetRelativeRotation(InterpolatedRotation);
+	if (InterpolatedRotation.Equals(DesiredSpringArmRelativeRotation, KINDA_SMALL_NUMBER))
+	{
+		SpringArm->SetRelativeRotation(DesiredSpringArmRelativeRotation);
+		bHasDesiredSpringArmRelativeRotation = false;
+	}
 }
 
 void UGKitCameraOperatorComponent::InitializeForPawn(APawn* Pawn, APlayerController* Controller, const bool bSnap)
@@ -658,7 +703,7 @@ void UGKitCameraOperatorComponent::SetLogicalViewRotation(const FRotator Rotatio
 		const FQuat CameraRelative = Camera.IsValid() ? AuthoredCameraRelativeTransform.GetRotation() : FQuat::Identity;
 		const FQuat DesiredArmWorld = (Rotation.Quaternion() * CameraRelative.Inverse()).GetNormalized();
 		const FQuat ParentWorld = SpringArm->GetAttachParent() ? SpringArm->GetAttachParent()->GetComponentQuat() : FQuat::Identity;
-		SpringArm->SetRelativeRotation((ParentWorld.Inverse() * DesiredArmWorld).Rotator());
+		SetSpringArmRotationTarget((ParentWorld.Inverse() * DesiredArmWorld).Rotator(), bSnap);
 		LogicalViewRotation = Rotation.GetNormalized();
 		bHasLogicalRotation = false;
 	}
@@ -704,12 +749,13 @@ void UGKitCameraOperatorComponent::AddLookInput(const FVector2D DeltaDegrees)
 	LogicalViewRotation.Pitch = FMath::Clamp(FRotator::NormalizeAxis(LogicalViewRotation.Pitch + DeltaDegrees.Y), -89.0f, 89.0f);
 	if (UsesOperatorArmOrbit())
 	{
-		const FRotator Current = SpringArm->GetRelativeRotation();
+		const FRotator Current = bHasDesiredSpringArmRelativeRotation
+			? DesiredSpringArmRelativeRotation : SpringArm->GetRelativeRotation();
 		const FRotator RelativeRotation(
 			FMath::Clamp(FRotator::NormalizeAxis(Current.Pitch + DeltaDegrees.Y), SpringArm->MinimumPitch, SpringArm->MaximumPitch),
 			FMath::Clamp(FRotator::NormalizeAxis(Current.Yaw + DeltaDegrees.X), SpringArm->MinimumYaw, SpringArm->MaximumYaw),
 			SpringArm->bAllowBoomRoll ? Current.Roll : 0.0f);
-		SpringArm->SetRelativeRotation(RelativeRotation);
+		SetSpringArmRotationTarget(RelativeRotation, false);
 		LogicalViewRotation = (SpringArm->GetComponentQuat() * AuthoredCameraRelativeTransform.GetRotation()).Rotator();
 	}
 	else
@@ -841,8 +887,9 @@ void UGKitCameraOperatorComponent::Evaluate(const float DeltaTime, const bool bF
 				: (AuthoredCameraWorldRotation * CameraRelative.Inverse()).GetNormalized();
 			const FQuat DesiredArmWorld = ControllerRotation;
 			const FQuat ParentWorld = SpringArm->GetAttachParent() ? SpringArm->GetAttachParent()->GetComponentQuat() : FQuat::Identity;
-			SpringArm->SetRelativeRotation((ParentWorld.Inverse() * DesiredArmWorld).Rotator());
+			SetSpringArmRotationTarget((ParentWorld.Inverse() * DesiredArmWorld).Rotator(), bSnap);
 		}
+		UpdateSpringArmRotation(DeltaTime, bSnap);
 		SpringArm->SetCollisionIgnoredActor(Anchor.IsValid() ? Anchor->TargetActor.Get() : nullptr);
 		const float ArmLength = DesiredArmLength >= 0.0f ? DesiredArmLength : SpringArm->TargetArmLength;
 		SpringArm->UpdateCameraArm(DeltaTime, bSnap, ArmLength);
@@ -969,6 +1016,8 @@ void UGKitCameraOperatorComponent::ResetTransientState()
 	LastEvaluatedFrame = MAX_uint64;
 	bSnapPending = true;
 	DesiredArmLength = SpringArm.IsValid() ? SpringArm->TargetArmLength : -1.0f;
+	DesiredSpringArmRelativeRotation = SpringArm.IsValid() ? SpringArm->GetRelativeRotation() : FRotator::ZeroRotator;
+	bHasDesiredSpringArmRelativeRotation = false;
 	if (Anchor.IsValid()) Anchor->SnapToTarget();
 	if (Focus.IsValid()) Focus->SnapToTarget();
 	if (ConstraintsComposer.IsValid()) ConstraintsComposer->ResetComposition();

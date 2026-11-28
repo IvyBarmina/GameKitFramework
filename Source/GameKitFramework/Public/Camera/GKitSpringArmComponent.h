@@ -51,6 +51,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="GKit Camera|Arm", meta=(DisplayName="Zoom Interpolation Speed", ClampMin="0.0", ToolTip="How quickly Camera Operator arm evaluation approaches the input-selected Target Arm Length. Zero applies the selected length immediately; it does not control Damped Track or collision response."))
 	float ZoomInterpolationSpeed = 8.0f;
 
+	/** How quickly Operator-supplied rotation targets are applied to this arm. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="GKit Camera|Arm", meta=(DisplayName="Rotation Interpolation Speed", ClampMin="0.0", ToolTip="How quickly Camera Operator arm evaluation approaches Look or operator-supplied Controller rotation targets. Zero applies the selected rotation immediately. This does not control Anchor or Aim Target tracking damping."))
+	float RotationInterpolationSpeed = 0.0f;
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void UpdateDesiredArmLocation(bool bDoTrace, bool bDoLocationLag, bool bDoRotationLag, float DeltaTime) override;

@@ -145,6 +145,8 @@ private:
 		EGKitCameraTargetAction& OutAction) const;
 	FQuat ResolveBaseAim(const FVector& CameraLocation, float DeltaTime, bool bSnap);
 	FQuat GetAuthoredCameraWorldRotation() const;
+	void SetSpringArmRotationTarget(const FRotator& Rotation, bool bSnap);
+	void UpdateSpringArmRotation(float DeltaTime, bool bSnap);
 	void DrawDebugRig() const;
 
 	UPROPERTY(Transient) TWeakObjectPtr<UGKitCameraTrackingComponent> Anchor;
@@ -200,11 +202,13 @@ private:
 	FRotator ControlledCameraRotation = FRotator::ZeroRotator;
 	FRotator AimRotation = FRotator::ZeroRotator;
 	FRotator FinalCameraRotation = FRotator::ZeroRotator;
+	FRotator DesiredSpringArmRelativeRotation = FRotator::ZeroRotator;
 	FTransform AuthoredCameraRelativeTransform = FTransform::Identity;
 	FQuat AuthoredCameraWorldRotation = FQuat::Identity;
 	float DesiredArmLength = -1.0f;
 	uint64 LastEvaluatedFrame = MAX_uint64;
 	bool bHasLogicalRotation = false;
+	bool bHasDesiredSpringArmRelativeRotation = false;
 	bool bSnapPending = true;
 	bool bReferencesResolved = false;
 	bool bReferenceCacheInitialized = false;
