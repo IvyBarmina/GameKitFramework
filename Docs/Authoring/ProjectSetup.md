@@ -4,7 +4,7 @@
 
 ## 1. Подключите плагин
 
-Добавьте GameKitFramework в проект и включите его в Unreal Editor. Убедитесь, что также включены CommonUI, Enhanced Input и Niagara UI Renderer: это зависимости плагина.
+Добавьте GameKitFramework в проект и включите его в Unreal Editor. Убедитесь, что также включены CommonUI и Enhanced Input: это зависимости плагина.
 
 ## 2. Создайте Application Config проекта
 

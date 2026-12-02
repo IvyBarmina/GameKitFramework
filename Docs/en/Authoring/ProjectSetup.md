@@ -4,7 +4,7 @@ Use this guide to connect GameKitFramework's systems and starter assets to a new
 
 ## 1. Enable the plugin
 
-Add GameKitFramework to the project and enable it in Unreal Editor. Also enable CommonUI, Enhanced Input, and Niagara UI Renderer, which are plugin dependencies.
+Add GameKitFramework to the project and enable it in Unreal Editor. Also enable CommonUI and Enhanced Input, which are plugin dependencies.
 
 ## 2. Create the project Application Config
 

@@ -5,7 +5,7 @@ GameKitFramework is a reusable Unreal Engine plugin with runtime systems for app
 ## Requirements
 
 - Unreal Engine 5.8
-- Unreal plugins: CommonUI, Enhanced Input, and Niagara UI Renderer
+- Unreal plugins: CommonUI and Enhanced Input
 
 The plugin contains a `GameKitFramework` Runtime module and a `GameKitFrameworkEditor` Editor module. Runtime code does not depend on the optional Editor-only Model Context Protocol integration.
 
