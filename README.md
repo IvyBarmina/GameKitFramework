@@ -1,44 +1,42 @@
 # GameKitFramework
 
-GameKitFramework is a reusable Unreal Engine plugin with framework-level Runtime systems and opt-in Editor authoring tools.
+GameKitFramework is a reusable Unreal Engine plugin with runtime systems for application flow, UI, input, cameras, and interaction, plus opt-in Editor tools and starter assets.
 
-## Supported Unreal Engine version
+## Requirements
 
 - Unreal Engine 5.8
+- Unreal plugins: CommonUI, Enhanced Input, and Niagara UI Renderer
 
-## Modules
+The plugin contains a `GameKitFramework` Runtime module and a `GameKitFrameworkEditor` Editor module. Runtime code does not depend on the optional Editor-only Model Context Protocol integration.
 
-- `GameKitFramework` (`Runtime`) — application configuration and lifecycle, UI flow, input profile/router, presentation widgets, and shared framework types.
-- `GameKitFrameworkEditor` (`Editor`) — GKit Dev Tools, project/map initialization helpers, rendering baseline operations, and selected-actor lighting tools.
+## Capabilities
 
-The plugin content mount point remains `/GameKitFramework/`.
+- **Application flow:** project configuration, world-role registration, frontend/gameplay/loading phases, map travel, transitions, and pause handling.
+- **UI:** CommonUI root and screen flow, registry-based routes, window/modal widgets, and presentation helpers for notifications and interaction prompts.
+- **Input:** Enhanced Input profiles and a local-player router that reconciles mapping contexts with application and UI state, including inspect and cinematic modes.
+- **Camera:** a per-player camera director with camera rigs, tracking and composition, request stacks, authored shots, and Sequencer-based cinematic cues.
+- **Interaction:** reusable interactor/interactable components and Blueprint-facing interaction data and presentation contracts.
+- **Starter content:** example maps, GameModes, PlayerController, input assets, UI widgets, camera rigs, and lighting presets.
+- **Editor tools:** GKit Dev Tools for rendering baselines, selected-actor lighting setup, and project/map initialization actions. Map-template creation currently depends on project-provided source maps; adapt its source references for the target project before using that action.
 
-## Plugin dependencies
+## Integration plan
 
-The descriptor enables the Unreal plugins `CommonUI`, `EnhancedInput`, and `NiagaraUIRenderer`. Runtime module dependencies are Unreal engine modules, including CommonUI and Enhanced Input. The Editor module uses standard Unreal Editor/Slate modules. `ModelContextProtocol` is optional, Editor-only integration; GKit Runtime does not depend on it.
-
-## Use GKit Dev Tools
-
-Enable `GameKitFramework` in the project, open the Unreal Editor, then use **Tools → GKit Dev Tools**. The panel exposes configured application/UI assets and explicit project authoring actions, including map initialization, rendering baseline application, and selected-actor lighting setup. These project changes are initiated by the developer; loading the plugin does not apply them automatically.
-
-The current map-template initializer uses Corporate Graveyard donor levels at `/Game/CorporateGraveyard/Maps/` as its source. This is an Editor authoring dependency of that initializer, not a Runtime module dependency.
+1. Add this repository to the project's `Plugins` directory, enable `GameKitFramework`, and enable its required Unreal plugin dependencies.
+2. Create a project-owned `UGKitApplicationConfig`, assign the frontend, loading, and gameplay maps, UI roots, Screen Registry, and optional input profile. Set it as the project's default in **Project Settings → Game → GameKit Framework**.
+3. Register each map's world role through its GameMode. Add `UGKitUIRootHostComponent` and `UGKitInputRouterComponent` to the local PlayerController, then configure the PlayerController's camera manager to use `AGKitCameraDirector` if the project uses GKit camera features.
+4. Add route tags and matching entries to the Screen Registry; configure the UI layers, widgets, and Enhanced Input mapping contexts for the project's controls.
+5. Start from the supplied assets where useful, replace them with project-owned assets, and verify frontend, loading, gameplay, pause, and camera transitions in the target project.
 
 ## Screen Registry tags
 
-`Content/Data/Configuration/ScreenRegistryTags.ini`, beside `DA_GKitAppConfig`, contains the default `UI.Window.Frontend` and `UI.Window.Pause` routes. The Runtime module registers this directory with `GameplayTagsManager` at startup, and its `.ini` files are included in packaged builds. Add custom route tags to this file and matching entries to your Screen Registry, then restart the Editor to reload the tag source. The two built-in routes also remain registered as native gameplay tags.
+The plugin includes `UI.Window.Frontend` and `UI.Window.Pause` as default routes. The Runtime module registers the plugin's `Content/Data/Configuration` directory with `GameplayTagsManager`, and its `.ini` files are included in packaged builds. Add custom route tags there and add matching entries to the Screen Registry, then restart the Editor to reload the tag source. The two default routes are also registered as native gameplay tags.
 
-## Connect as a Git submodule
+## World Partition and camera ViewTargets
 
-For this workstation's local repository:
+When GKit Camera Director uses a camera rig Actor as the PlayerController ViewTarget, Unreal's native PlayerController World Partition source may use that Actor's eye viewpoint. This can differ from the possessed Pawn and the rendered camera position. GKit warns when World Partition runtime streaming and the native PlayerController source are both enabled; it does not manage streaming sources.
 
-```powershell
-git submodule add file:///D:/Games/EpicGames/UE/Modules/GameKitFramework Plugins/GameKitFramework
-```
+For pawn-based streaming, disable **Enable Streaming Source** on the PlayerController and add a **World Partition Streaming Source Component** to the controlled Pawn. Keep **Streaming Source Enabled** and **Target State = Activated** on that component. `AttachToPawn` is not needed because the component reads its position from its owning Pawn. Projects can choose other streaming origins or add sources for gameplay, remote-view, or cinematic needs.
 
-After cloning the parent project, initialize its submodules with:
+## Editor tools
 
-```powershell
-git submodule update --init --recursive
-```
-
-The `file://` source above is local to this machine. To share the plugin with other machines, configure a separately managed repository source before distributing the parent project.
+Open **Tools → GKit Dev Tools** in Unreal Editor to access configured application/UI assets and explicit project authoring actions. Map initialization, rendering baseline application, and selected-actor lighting setup run only when requested; enabling the plugin does not apply these project changes automatically.
