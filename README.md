@@ -40,3 +40,7 @@ For pawn-based streaming, disable **Enable Streaming Source** on the PlayerContr
 ## Editor tools
 
 Open **Tools → GKit Dev Tools** in Unreal Editor to access configured application/UI assets and explicit project authoring actions. Map initialization, rendering baseline application, and selected-actor lighting setup run only when requested; enabling the plugin does not apply these project changes automatically.
+
+## Documentation
+
+See the [GameKitFramework authoring guides](Docs/README.md) for project setup, Application/UI, Input, Camera, Interaction, lighting, and examples in the plugin's Content folder. English is the primary language; Russian versions are linked from the documentation index.
