@@ -22,6 +22,7 @@
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "Math/RotationMatrix.h"
+#include "WorldPartition/WorldPartition.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogGKitCameraDirector, Log, All);
 
@@ -1715,6 +1716,20 @@ void AGKitCameraDirector::InitializeFor(APlayerController* PC)
 {
 	Super::InitializeFor(PC);
 	if (!IsValid(PC)) return;
+
+	if (UWorld* World = PC->GetWorld())
+	{
+		if (UWorldPartition* WorldPartition = World->GetWorldPartition();
+			WorldPartition && WorldPartition->IsStreamingEnabled() && PC->IsStreamingSourceEnabled())
+		{
+			UE_LOG(LogGKitCameraDirector, Warning,
+				TEXT("GKit Camera: Native PlayerController World Partition Streaming Source is enabled.\n\n")
+				TEXT("GKit camera rigs may use a ViewTarget whose actor transform does not represent the possessed Pawn or the rendered camera position.\n\n")
+				TEXT("For reliable pawn-based streaming, disable the native PlayerController Streaming Source and add a World Partition Streaming Source Component to your Pawn.\n\n")
+				TEXT("GKit does not manage World Partition streaming sources automatically."));
+		}
+	}
+
 	PC->OnPossessedPawnChanged.AddUniqueDynamic(this, &ThisClass::HandlePossessionChanged);
 	PC->OnEndPlay.AddUniqueDynamic(this, &ThisClass::HandleControllerEndPlay);
 	UpdatePossession();
